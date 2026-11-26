@@ -261,6 +261,9 @@ export interface LogSummary {
   untracked_snapshots_ms: number;
   card_cpu_snapshot_mb?: number;
   card_wait_ms?: number;
+  avg_thin_ms?: number;
+  peak_card_copies_mb?: number;
+  texture_oom_warnings?: number;
   suggested_fix?: string | null;
   crash_detected?: boolean;
   crash_log_path?: string | null;

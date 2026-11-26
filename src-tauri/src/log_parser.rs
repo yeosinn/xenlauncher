@@ -60,6 +60,9 @@ pub struct LogSummary {
     pub peak_ram_load_percent: Option<u64>,
     pub card_buffers_min_kb: Option<u64>,
     pub card_buffers_max_mb: Option<u64>,
+    pub avg_thin_ms: f64,
+    pub peak_card_copies_mb: u64,
+    pub texture_oom_warnings: u64,
     pub early_pipelines_total: Option<u64>,
     pub early_pipelines_started_max: u64,
     pub max_dropped_pipeline: u64,
@@ -214,6 +217,7 @@ pub fn parse_log_str(file_name: &str, raw: &str) -> LogSummary {
 
     let mut heap_tex_samples = Vec::new();
     let mut snapshot_samples = Vec::new();
+    let mut thin_samples = Vec::new();
     let mut seen_untranslated = BTreeSet::new();
     let mut seen_refused = BTreeSet::new();
     let mut seen_warnings = BTreeSet::new();
@@ -301,6 +305,23 @@ pub fn parse_log_str(file_name: &str, raw: &str) -> LogSummary {
             if let Some(mb) = parse_u64_after(rec, "card_buffers_max_mb=") {
                 summary.card_buffers_max_mb = Some(mb);
             }
+        }
+
+        if rec.contains("list calls translated")
+            && let Some(ms) = parse_number_before(rec, " ms")
+        {
+            thin_samples.push(ms);
+        }
+
+        if let Some(idx) = rec.find("host copies in the card's memory:")
+            && let Some(mb) =
+                parse_number_before(&rec[idx + "host copies in the card's memory:".len()..], " MB")
+        {
+            summary.peak_card_copies_mb = summary.peak_card_copies_mb.max(mb as u64);
+        }
+
+        if rec.contains("although the card has no room for new ones") {
+            summary.texture_oom_warnings += 1;
         }
 
         if rec.contains("ms waiting for the card in them")
@@ -494,6 +515,9 @@ pub fn parse_log_str(file_name: &str, raw: &str) -> LogSummary {
     if !snapshot_samples.is_empty() {
         summary.untracked_snapshots_ms = snapshot_samples.iter().sum::<f64>() / snapshot_samples.len() as f64;
     }
+    if !thin_samples.is_empty() {
+        summary.avg_thin_ms = thin_samples.iter().sum::<f64>() / thin_samples.len() as f64;
+    }
     if summary.min_vram_budget_mb == u64::MAX {
         summary.min_vram_budget_mb = 0;
     }
@@ -556,6 +580,32 @@ fn populate_verdict(s: &mut LogSummary) {
         findings.push(format!(
             "Umbral de copia en GPU alto ({} MB minimo); muchos buffers medianos se quedan en RAM/CPU.",
             min_kb / 1024
+        ));
+    }
+    if let (Some(min_kb), Some(max_mb)) = (s.card_buffers_min_kb, s.card_buffers_max_mb)
+        && min_kb < 1024
+        && s.peak_card_copies_mb > max_mb
+    {
+        findings.push(format!(
+            "Cache GPU de copias desbordada ({} MB usados > limite {} MB con MIN_KB={min_kb}): expulsa buffers grandes a CPU.",
+            s.peak_card_copies_mb, max_mb
+        ));
+    }
+    if s.min_vram_budget_mb > 0 && s.peak_vram_used_mb.saturating_mul(100) >= s.min_vram_budget_mb.saturating_mul(94) {
+        let tex_note = if s.texture_oom_warnings > 0 {
+            format!(" ({} avisos sin espacio para texturas)", s.texture_oom_warnings)
+        } else {
+            String::new()
+        };
+        findings.push(format!(
+            "VRAM al limite ({}/{} MB, Shared {} MB){tex_note}.",
+            s.peak_vram_used_mb, s.min_vram_budget_mb, s.peak_shared_mb
+        ));
+    }
+    if s.avg_thin_ms >= 300.0 {
+        findings.push(format!(
+            "Cuello CPU traduciendo llamadas de lista (VICTORY_THIN: {:.0} ms totales entre hilos/frame).",
+            s.avg_thin_ms
         ));
     }
     if s.avg_heap_buffers_ms >= 80.0 || s.avg_heap_textures_ms >= 40.0 {
@@ -738,5 +788,26 @@ mod tests {
         assert!((s.gameplay_avg_fps - 2.5).abs() < 0.01);
         assert_eq!(s.card_buffers_min_kb, Some(16384));
         assert_eq!(s.suggested_fix.as_deref(), Some("apply_16gb_safe_preset"));
+    }
+
+    #[test]
+    fn parses_thin_vram_saturation_and_card_buffer_overflow() {
+        let sample = "\
+2026-11-26T23:31:00.000Z INFO victory_gpu::shadow: vram_budget_mb=6778 card_buffers_min_kb=64 card_buffers_max_mb=640 card buffer limits
+2026-11-26T23:31:05.000Z INFO victory_gpu::host: 2.6 fps, 384.0 ms/frame (120.0 preparing: copies 30.0 ms 90.0 MB, textures 15.0 ms 40.0 MB; 21.5 on the GPU; 38.2 copying back 12.0 MB), 4416 draws/frame, dropped 624 without a host pipeline (4 being made) and 1365 indirect; heap buffers 1.0 passes 23.1 ms;
+2026-11-26T23:31:05.001Z INFO victory_gpu::host: video memory as the system counts it, with the memory line: the card's own: budget 6778 MB, in use 6754 MB, 0 MB could still be reserved, 0 MB reserved; the PC's shared with the card: budget 8120 MB, in use 6276 MB
+2026-11-26T23:31:05.002Z INFO victory_gpu::shadow: host copies in the card's memory: 3251 copies 720 MB, their bytes from before 720 MB; per frame: 3251.0
+2026-11-26T23:31:05.003Z INFO victory_gpu::list::thin: list calls translated by threads of ours per frame (VICTORY_THIN): 12904 in 1205.5 ms (all threads), 12.0 lists, 18.0 pieces; left in the middle 0.00
+2026-11-26T23:31:05.004Z INFO victory_gpu::resource: the texture's pool in the card was told to grow by 128 MB, although the card has no room for new ones
+";
+        let s = parse_log_str("thin-overflow.log", sample);
+        assert!((s.avg_thin_ms - 1205.5).abs() < 0.01);
+        assert_eq!(s.peak_card_copies_mb, 720);
+        assert_eq!(s.texture_oom_warnings, 1);
+        assert_eq!(s.card_buffers_min_kb, Some(64));
+        assert_eq!(s.card_buffers_max_mb, Some(640));
+        assert!(s.findings.iter().any(|f| f.contains("desbordada")));
+        assert!(s.findings.iter().any(|f| f.contains("VRAM al limite")));
+        assert!(s.findings.iter().any(|f| f.contains("VICTORY_THIN")));
     }
 }

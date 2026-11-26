@@ -141,9 +141,10 @@ pub fn builtin_presets() -> Vec<HardwarePreset> {
     amd_desktop.insert("VICTORY_CARD_BUFFERS_MB".into(), "896".into());
 
     let mut coolfox_8gb = cool_fox_base_env();
-    coolfox_8gb.insert("VICTORY_CARD_ROOM_FOR_TARGETS_MB".into(), "1400".into());
+    coolfox_8gb.insert("VICTORY_CARD_ROOM_FOR_TARGETS_MB".into(), "1600".into());
     coolfox_8gb.insert("VICTORY_CARD_BUFFERS_MB".into(), "896".into());
     coolfox_8gb.insert("VICTORY_CARD_BUFFERS_MIN_MB".into(), "1".into());
+    coolfox_8gb.insert("VICTORY_TEXTURE_BUDGET_MB".into(), "3400".into());
     coolfox_8gb.insert("VICTORY_MAP_THREADS".into(), "2".into());
 
     let mut coolfox_high = cool_fox_base_env();
@@ -153,11 +154,12 @@ pub fn builtin_presets() -> Vec<HardwarePreset> {
     coolfox_high.insert("VICTORY_MAP_THREADS".into(), "2".into());
 
     let mut xen_16gb_safe = cool_fox_base_env();
-    xen_16gb_safe.insert("VICTORY_CARD_ROOM_FOR_TARGETS_MB".into(), "1200".into());
-    xen_16gb_safe.insert("VICTORY_CARD_BUFFERS_MB".into(), "640".into());
+    xen_16gb_safe.insert("VICTORY_CARD_ROOM_FOR_TARGETS_MB".into(), "1500".into());
+    xen_16gb_safe.insert("VICTORY_CARD_BUFFERS_MB".into(), "896".into());
     xen_16gb_safe.insert("VICTORY_CARD_BUFFERS_MIN_MB".into(), "1".into());
+    xen_16gb_safe.insert("VICTORY_TEXTURE_BUDGET_MB".into(), "3200".into());
     xen_16gb_safe.insert("VICTORY_MAP_THREADS".into(), "1".into());
-    xen_16gb_safe.insert("VICTORY_PIPELINE_WORKERS".into(), "2".into());
+    xen_16gb_safe.insert("VICTORY_PIPELINE_WORKERS".into(), "3".into());
 
     vec![
         HardwarePreset {
@@ -223,10 +225,20 @@ pub fn effective_tuning_env(version: &VersionEntry, diag_mode: bool) -> BTreeMap
                 .as_deref()
                 .map(preset_env_by_id)
                 .unwrap_or_else(common_tuned_env);
+            let preset_uses_min_mb = env.contains_key("VICTORY_CARD_BUFFERS_MIN_MB")
+                || env.contains_key("XEN_CARD_BUFFERS_MIN_MB");
             for (k, v) in &version.custom_env {
-                if !k.trim().is_empty() && !v.trim().is_empty() {
-                    env.insert(k.trim().to_owned(), v.trim().to_owned());
+                let key = k.trim();
+                let val = v.trim();
+                if key.is_empty() || val.is_empty() {
+                    continue;
                 }
+                if preset_uses_min_mb
+                    && (key == "VICTORY_CARD_BUFFERS_MIN_KB" || key == "XEN_CARD_BUFFERS_MIN_KB")
+                {
+                    continue;
+                }
+                env.insert(key.to_owned(), val.to_owned());
             }
             if diag_mode && !env.contains_key("VICTORY_D3D12_DRED") {
                 env.insert("VICTORY_D3D12_DRED".into(), "faults".into());
@@ -258,12 +270,23 @@ pub fn validate_env_warnings(env: &BTreeMap<String, String>) -> Vec<String> {
             "VICTORY_PIPELINE_WAIT_MS={ms} es demasiado bajo: puede descartar miles de draws y hacer desaparecer geometria mientras se compilan PSOs (recomendado: omitir o >= 500)."
         ));
     }
-    let card_mb = env
-        .get("VICTORY_CARD_BUFFERS_MB")
-        .and_then(|v| v.parse::<u64>().ok());
-    if env.contains_key("VICTORY_CARD_BUFFERS_MIN_KB") && card_mb.is_some_and(|mb| mb < 896) {
+    let get_opt = |suffix: &str| -> Option<&str> {
+        env.get(&format!("XEN_{suffix}"))
+            .or_else(|| env.get(&format!("VICTORY_{suffix}")))
+            .map(String::as_str)
+    };
+    let card_mb = get_opt("CARD_BUFFERS_MB").and_then(|v| v.parse::<u64>().ok());
+    let has_min_kb = get_opt("CARD_BUFFERS_MIN_KB").is_some();
+    let has_min_mb = get_opt("CARD_BUFFERS_MIN_MB").is_some();
+    if has_min_kb && has_min_mb {
         warnings.push(
-            "VICTORY_CARD_BUFFERS_MIN_KB con VICTORY_CARD_BUFFERS_MB < 896 expulsa buffers grandes a snapshots de CPU y hunde el rendimiento en copying back."
+            "Mezclar CARD_BUFFERS_MIN_KB con CARD_BUFFERS_MIN_MB crea comportamiento inconsistente; elimina MIN_KB si el preset ya protege buffers grandes con MIN_MB=1."
+                .into(),
+        );
+    }
+    if has_min_kb && card_mb.is_some_and(|mb| mb < 1024) {
+        warnings.push(
+            "CARD_BUFFERS_MIN_KB con CARD_BUFFERS_MB < 1024 expulsa buffers medianos/grandes a snapshots de CPU y puede hundir los FPS a < 5 en copy-back."
                 .into(),
         );
     }
@@ -797,5 +820,44 @@ mod tests {
         .unwrap();
         assert_eq!(inv_warm.args, vec!["warm", "--used"]);
         assert!(validate_env_warnings(&preset_env_by_id("xen-16gb-safe")).is_empty());
+    }
+
+    #[test]
+    fn preset_mode_drops_conflicting_min_kb_and_warns_when_mixed() {
+        let xen_safe = preset_env_by_id("xen-16gb-safe");
+        assert_eq!(
+            xen_safe.get("VICTORY_TEXTURE_BUDGET_MB").map(String::as_str),
+            Some("3200")
+        );
+        assert_eq!(
+            xen_safe.get("VICTORY_CARD_BUFFERS_MB").map(String::as_str),
+            Some("896")
+        );
+
+        let mut custom = BTreeMap::new();
+        custom.insert("VICTORY_CARD_BUFFERS_MIN_KB".into(), "64".into());
+        custom.insert("XEN_CARD_BUFFERS_MIN_KB".into(), "64".into());
+        custom.insert("VICTORY_MAP_THREADS".into(), "1".into());
+        let version = VersionEntry {
+            id: "v".into(),
+            name: "v".into(),
+            profile_mode: ProfileMode::Preset,
+            preset_id: Some("coolfox-8gb".into()),
+            custom_env: custom,
+            ..Default::default()
+        };
+        let eff = effective_tuning_env(&version, false);
+        assert!(!eff.contains_key("VICTORY_CARD_BUFFERS_MIN_KB"));
+        assert!(!eff.contains_key("XEN_CARD_BUFFERS_MIN_KB"));
+        assert_eq!(eff.get("VICTORY_CARD_BUFFERS_MIN_MB").map(String::as_str), Some("1"));
+        assert_eq!(eff.get("VICTORY_MAP_THREADS").map(String::as_str), Some("1"));
+
+        let mut broken_manual = BTreeMap::new();
+        broken_manual.insert("XEN_CARD_BUFFERS_MIN_KB".into(), "64".into());
+        broken_manual.insert("XEN_CARD_BUFFERS_MB".into(), "640".into());
+        broken_manual.insert("VICTORY_CARD_BUFFERS_MIN_MB".into(), "1".into());
+        let warns = validate_env_warnings(&broken_manual);
+        assert!(warns.iter().any(|w| w.contains("MIN_KB")));
+        assert!(warns.iter().any(|w| w.contains("< 1024")));
     }
 }

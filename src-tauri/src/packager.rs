@@ -130,10 +130,35 @@ fn build_launcher_ps1(version: &VersionEntry, diag_dred_mode: &str) -> String {
         let escaped = v.replace('"', "`\"");
         env_lines.push_str(&format!("    \"{k}\" = \"{escaped}\"\r\n"));
     }
-    let warm_precompile = if version.capabilities.supports_precompile {
-        "if ($Precompile) { $TArgs += '--precompile' }"
+    let warm_block = if version.capabilities.supports_shaders_cmd == Some(true) {
+        r#"if ($Warm -or $Precompile) {
+        if ($Warm) {
+            & $Rel shaders
+            if ($LASTEXITCODE -ne 0) { throw "shaders fallo ($LASTEXITCODE)" }
+        }
+        if ($Precompile) {
+            & $Rel warm --used
+            if ($LASTEXITCODE -ne 0) { Write-Host "warm --used finalizado sin pipelines previos ($LASTEXITCODE)" }
+        }
+        if (-not $Launch -and -not $Exe) { return }
+    }"#
+        .to_owned()
     } else {
-        "# build sin precompilacion separada"
+        let warm_precompile = if version.capabilities.supports_precompile {
+            "if ($Precompile) { $TArgs += '--precompile' }"
+        } else {
+            "# build sin precompilacion separada"
+        };
+        format!(
+            r#"if ($Warm -or $Precompile) {{
+        $TArgs = @("translate")
+        if ($Warm) {{ $TArgs += @("--warm", "all") }}
+        {warm_precompile}
+        & $Rel @TArgs
+        if ($LASTEXITCODE -ne 0) {{ throw "translate fallo ($LASTEXITCODE)" }}
+        if (-not $Launch -and -not $Exe) {{ return }}
+    }}"#
+        )
     };
     let dred_block = if !matches!(version.profile_mode, crate::store::ProfileMode::Native) && !diag_dred_mode.is_empty() {
         format!("if ($Diag -and -not $EnvMap.Contains('VICTORY_D3D12_DRED')) {{ $EnvMap['VICTORY_D3D12_DRED'] = '{diag_dred_mode}' }}")
@@ -173,14 +198,7 @@ try {{
         $Content = "[paths]`r`ngame_dir = '$Dir'`r`ntest_titles = []`r`n"
         [System.IO.File]::WriteAllText($Toml, $Content, [System.Text.UTF8Encoding]::new($false))
     }}
-    if ($Warm -or $Precompile) {{
-        $TArgs = @("translate")
-        if ($Warm) {{ $TArgs += @("--warm", "all") }}
-        {warm_precompile}
-        & $Rel @TArgs
-        if ($LASTEXITCODE -ne 0) {{ throw "translate fallo ($LASTEXITCODE)" }}
-        if (-not $Launch -and -not $Exe) {{ return }}
-    }}
+    {warm_block}
     if (-not $Exe) {{
         $Exe = (Read-Host "Arrastra el .exe del juego y pulsa Enter").Trim().Trim('"').Trim("'")
     }}
@@ -573,5 +591,41 @@ mod tests {
         let mut ar = zip::ZipArchive::new(File::open(&out_zip).unwrap()).unwrap();
         assert!(ar.by_name("data/7952987A/slot0.sav").is_ok());
         assert!(ar.by_name("xen-saves-manifest.json").is_ok());
+    }
+
+    #[test]
+    fn exports_xen_portable_zip_using_shaders_and_warm_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let rel = dir.path().join("xen-runtime.exe");
+        fs::write(&rel, b"dummy-xen").unwrap();
+
+        let mut xen_ver = VersionEntry {
+            id: "v-xen".into(),
+            name: "Xen Runtime v0.2.0".into(),
+            root_dir: dir.path().to_string_lossy().into_owned(),
+            release_exe: rel.to_string_lossy().into_owned(),
+            profile_mode: ProfileMode::Preset,
+            preset_id: Some("xen-16gb-safe".into()),
+            capabilities: CliCapabilities {
+                supports_precompile: false,
+                supports_shaders_cmd: Some(true),
+                supports_warm_cmd: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let out = dir.path().join("xen-portable.zip");
+        export_portable_zip(&xen_ver, &out, false, "faults").unwrap();
+        let mut ar = zip::ZipArchive::new(File::open(&out).unwrap()).unwrap();
+        let mut ps1 = String::new();
+        ar.by_name("xen-portable/launch-victory.ps1")
+            .unwrap()
+            .read_to_string(&mut ps1)
+            .unwrap();
+        assert!(ps1.contains("shaders"));
+        assert!(ps1.contains("warm"));
+        assert!(!ps1.contains("\"translate\""));
+        assert!(ps1.contains("VICTORY_TEXTURE_BUDGET_MB\" = \"3200\""));
+        xen_ver.name.clear();
     }
 }

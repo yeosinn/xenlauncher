@@ -287,25 +287,38 @@ export default function App() {
         }
         if (queuedWarm) {
           chainWarmRef.current = null;
-          setToast("Shaders traducidos; iniciando paso 2 (warm --used)...");
           window.setTimeout(() => {
             void api
-              .startWarmShaders({
-                version_id: queuedWarm.versionId,
-                game_id: queuedWarm.gameId,
-                mode: "warm_pipelines",
-                custom_hashes_file: null,
-                precompile: true,
-                validate: false,
-                no_gpu: false,
-                host_wave: null,
-                view_limit: null,
-                jobs: queuedWarm.jobs,
-                fast_shader_scan: true,
-              })
-              .then((res) => {
-                setActiveTaskKind("warm");
-                setLastLogPath(res.log_path);
+              .getSandboxInfo(queuedWarm.versionId, queuedWarm.gameId, true)
+              .then((sb) => {
+                const count = sb.captured_pipelines_count ?? 0;
+                if (count <= 0) {
+                  setToast(
+                    "Shaders traducidos. Aún no hay pipelines usados capturados; entra al juego primero y luego pulsa Precalentar.",
+                  );
+                  return null;
+                }
+                setToast(
+                  `Shaders traducidos; iniciando paso 2 (warm --used sobre ${count} pipelines)...`,
+                );
+                return api
+                  .startWarmShaders({
+                    version_id: queuedWarm.versionId,
+                    game_id: queuedWarm.gameId,
+                    mode: "warm_pipelines",
+                    custom_hashes_file: null,
+                    precompile: true,
+                    validate: false,
+                    no_gpu: false,
+                    host_wave: null,
+                    view_limit: null,
+                    jobs: queuedWarm.jobs,
+                    fast_shader_scan: true,
+                  })
+                  .then((res) => {
+                    setActiveTaskKind("warm");
+                    setLastLogPath(res.log_path);
+                  });
               })
               .catch((e) => setToast(`Paso 2 omitido: ${formatError(e)}`));
           }, 150);

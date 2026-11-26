@@ -201,7 +201,7 @@ export function buildLogMarkdownSummary(
         : "";
     lines.push(
       `- **FPS:** ${summary.avg_fps.toFixed(1)} avg${gameplayNote} (min ${summary.min_fps.toFixed(1)} / max ${summary.max_fps.toFixed(1)}, ${summary.avg_frame_ms.toFixed(1)} ms/frame)`,
-      `- **Desglose medio:** GPU ${summary.avg_gpu_ms.toFixed(1)} ms | copies ${summary.avg_copies_ms.toFixed(1)} ms | copy-back ${summary.avg_copy_back_ms.toFixed(1)} ms | heap_buf ${summary.avg_heap_buffers_ms.toFixed(1)} ms | heap_tex ${summary.avg_heap_textures_ms.toFixed(1)} ms`,
+      `- **Desglose medio:** GPU ${summary.avg_gpu_ms.toFixed(1)} ms | copies ${summary.avg_copies_ms.toFixed(1)} ms | copy-back ${summary.avg_copy_back_ms.toFixed(1)} ms | heap_buf ${summary.avg_heap_buffers_ms.toFixed(1)} ms | heap_tex ${summary.avg_heap_textures_ms.toFixed(1)} ms${(summary.avg_thin_ms ?? 0) >= 50 ? ` | THIN CPU ${summary.avg_thin_ms!.toFixed(0)} ms` : ""}`,
     );
   }
   if (summary.crash_detected && summary.crash_reason) {
@@ -238,12 +238,15 @@ export function applyPresetToVersion(
   version: VersionEntry,
   presetId: string,
 ): Promise<LauncherConfig> {
+  const cleanedCustomEnv = { ...version.custom_env };
+  delete cleanedCustomEnv.VICTORY_CARD_BUFFERS_MIN_KB;
+  delete cleanedCustomEnv.XEN_CARD_BUFFERS_MIN_KB;
   return api.updateVersionConfig({
     versionId: version.id,
     name: version.name,
     profileMode: "preset",
     presetId,
-    customEnv: version.custom_env,
+    customEnv: cleanedCustomEnv,
     shareDataDir: version.share_data_dir,
     sharedCacheKey: version.shared_cache_key,
     preserveNativeToml: version.preserve_native_toml,

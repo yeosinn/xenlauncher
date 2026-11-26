@@ -164,9 +164,24 @@ function FrameTimeBreakdown({ summary }: { summary: LogSummary }) {
 
   return (
     <div className="space-y-3 border-t border-white/[0.06] pt-5">
-      <span className="block text-xs font-medium text-zinc-200">
-        Desglose medio por frame ({summary.avg_frame_ms.toFixed(1)} ms)
-      </span>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="block text-xs font-medium text-zinc-200">
+          Desglose medio por frame ({summary.avg_frame_ms.toFixed(1)} ms)
+        </span>
+        {((summary.avg_thin_ms ?? 0) >= 50 || (summary.peak_card_copies_mb ?? 0) > 0) && (
+          <span className="text-[11px] font-mono text-amber-300/90">
+            {(summary.avg_thin_ms ?? 0) >= 50
+              ? `THIN CPU ${summary.avg_thin_ms!.toFixed(0)} ms`
+              : ""}
+            {(summary.avg_thin_ms ?? 0) >= 50 && (summary.peak_card_copies_mb ?? 0) > 0
+              ? " · "
+              : ""}
+            {(summary.peak_card_copies_mb ?? 0) > 0
+              ? `Copias GPU ${summary.peak_card_copies_mb} MB`
+              : ""}
+          </span>
+        )}
+      </div>
 
       <div className="flex h-2.5 w-full overflow-hidden rounded-full bg-white/[0.06]">
         {segments.map((seg) => (

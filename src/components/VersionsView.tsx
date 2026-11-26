@@ -227,7 +227,7 @@ export function VersionsView({ config, onConfigChange }: VersionsViewProps) {
         name: ver.name,
         profileMode: "custom",
         presetId: null,
-        customEnv: { ...ver.custom_env, ...script.env },
+        customEnv: { ...script.env },
         shareDataDir: ver.share_data_dir,
         sharedCacheKey: ver.shared_cache_key,
         preserveNativeToml: ver.preserve_native_toml,
