@@ -1,0 +1,219 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import type {
+  BootstrapState,
+  GameEntry,
+  HardwareInfo,
+  LaunchWindowAction,
+  LauncherConfig,
+  LocalDiscoveryResult,
+  LogFileItem,
+  LogSummary,
+  ProfileMode,
+  SandboxPaths,
+  ScanGameResult,
+  StartTaskResponse,
+  TaskFinishedEvent,
+  TaskOutputEvent,
+  VersionEntry,
+  WarmProgressEvent,
+  WarmRequest,
+} from "../types/launcher";
+
+export const api = {
+  getBootstrapState: () => invoke<BootstrapState>("get_bootstrap_state"),
+  refreshHardware: () => invoke<HardwareInfo>("refresh_hardware"),
+  getSandboxInfo: (versionId: string, gameId: string | null) =>
+    invoke<SandboxPaths>("get_sandbox_info", { versionId, gameId }),
+  scanGameExes: (gameDir: string) =>
+    invoke<ScanGameResult>("scan_game_exes", { gameDir }),
+  upsertGame: (game: GameEntry) =>
+    invoke<LauncherConfig>("upsert_game", { game }),
+  removeGame: (gameId: string) =>
+    invoke<LauncherConfig>("remove_game", { gameId }),
+  setActiveSelection: (
+    gameId: string | null,
+    versionId: string | null,
+    onGameLaunch: LaunchWindowAction,
+  ) =>
+    invoke<LauncherConfig>("set_active_selection", {
+      gameId,
+      versionId,
+      onGameLaunch,
+    }),
+  importVictoryVersion: (path: string, displayName: string | null) =>
+    invoke<LauncherConfig>("import_victory_version", { path, displayName }),
+  removeVersion: (versionId: string, deleteSandbox: boolean) =>
+    invoke<LauncherConfig>("remove_version", { versionId, deleteSandbox }),
+  reprobeVersion: (versionId: string) =>
+    invoke<LauncherConfig>("reprobe_version", { versionId }),
+  updateVersionConfig: (params: {
+    versionId: string;
+    name: string;
+    profileMode: ProfileMode;
+    presetId: string | null;
+    customEnv: Record<string, string>;
+    shareDataDir: boolean;
+    sharedCacheKey: string | null;
+    preserveNativeToml: boolean;
+  }) => invoke<LauncherConfig>("update_version_config", params),
+  previewEnvWarnings: (version: VersionEntry, diagMode: boolean) =>
+    invoke<string[]>("preview_env_warnings", { version, diagMode }),
+  startWarmShaders: (req: WarmRequest) =>
+    invoke<StartTaskResponse>("start_warm_shaders", { req }),
+  startRunGame: (versionId: string, gameId: string, diagMode: boolean) =>
+    invoke<StartTaskResponse>("start_run_game", {
+      versionId,
+      gameId,
+      diagMode,
+    }),
+  cancelActiveTask: () => invoke<boolean>("cancel_active_task"),
+  listVersionLogs: (versionId: string | null) =>
+    invoke<LogFileItem[]>("list_version_logs", { versionId }),
+  analyzeLog: (path: string) => invoke<LogSummary>("analyze_log", { path }),
+  saveHashesFile: (path: string, hashes: string[]) =>
+    invoke<number>("save_hashes_file", { path, hashes }),
+  exportVersionZip: (
+    versionId: string,
+    destZip: string,
+    includePdb: boolean,
+    diagDredMode: string,
+  ) =>
+    invoke<number>("export_version_zip", {
+      versionId,
+      destZip,
+      includePdb,
+      diagDredMode,
+    }),
+  openFolderInExplorer: (path: string) =>
+    invoke<void>("open_folder_in_explorer", { path }),
+  setAccentTheme: (theme: string) =>
+    invoke<LauncherConfig>("set_accent_theme", { theme }),
+  setGameCover: (gameId: string, imagePath: string | null) =>
+    invoke<LauncherConfig>("set_game_cover", { gameId, imagePath }),
+  getGameCoverData: (coverPath: string) =>
+    invoke<string>("get_game_cover_data", { coverPath }),
+  discoverLocalBuilds: () =>
+    invoke<LocalDiscoveryResult>("discover_local_builds"),
+  exportShaderCache: (versionId: string, destZip: string) =>
+    invoke<number>("export_shader_cache", { versionId, destZip }),
+  importShaderCache: (versionId: string, srcZip: string) =>
+    invoke<number>("import_shader_cache", { versionId, srcZip }),
+};
+
+export async function pickFolder(title: string): Promise<string | null> {
+  const res = await open({ directory: true, multiple: false, title });
+  return typeof res === "string" ? res : null;
+}
+
+export async function pickFile(
+  title: string,
+  filters?: { name: string; extensions: string[] }[],
+): Promise<string | null> {
+  const res = await open({ directory: false, multiple: false, title, filters });
+  return typeof res === "string" ? res : null;
+}
+
+export async function pickSaveFile(
+  title: string,
+  defaultPath?: string,
+  filters?: { name: string; extensions: string[] }[],
+): Promise<string | null> {
+  return save({ title, defaultPath, filters });
+}
+
+export function subscribeTaskEvents(handlers: {
+  onOutput: (ev: TaskOutputEvent) => void;
+  onWarmProgress: (ev: WarmProgressEvent) => void;
+  onFinished: (ev: TaskFinishedEvent) => void;
+}): Promise<UnlistenFn[]> {
+  return Promise.all([
+    listen<TaskOutputEvent>("victory-output", (e) => handlers.onOutput(e.payload)),
+    listen<WarmProgressEvent>("victory-warm-progress", (e) =>
+      handlers.onWarmProgress(e.payload),
+    ),
+    listen<TaskFinishedEvent>("victory-task-finished", (e) =>
+      handlers.onFinished(e.payload),
+    ),
+  ]);
+}
+
+export const windowControls = {
+  minimize: () => getCurrentWindow().minimize(),
+  toggleMaximize: () => getCurrentWindow().toggleMaximize(),
+  close: () => getCurrentWindow().close(),
+};
+
+export function formatError(err: unknown): string {
+  if (typeof err === "string") return err;
+  if (err && typeof err === "object" && "message" in err) {
+    return String((err as { message: unknown }).message);
+  }
+  return String(err);
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function buildLogMarkdownSummary(
+  summary: LogSummary,
+  versionLabel: string,
+  gameLabel: string,
+): string {
+  const lines: string[] = [
+    `### Resumen Xen — ${summary.file_name}`,
+    `- **Veredicto:** ${summary.headline}`,
+    `- **Version:** ${versionLabel} · **Juego:** ${gameLabel}`,
+  ];
+  if (summary.samples.length > 0) {
+    lines.push(
+      `- **FPS:** ${summary.avg_fps.toFixed(1)} avg (min ${summary.min_fps.toFixed(1)} / max ${summary.max_fps.toFixed(1)}, ${summary.avg_frame_ms.toFixed(1)} ms/frame)`,
+      `- **Desglose medio:** GPU ${summary.avg_gpu_ms.toFixed(1)} ms | copies ${summary.avg_copies_ms.toFixed(1)} ms | copy-back ${summary.avg_copy_back_ms.toFixed(1)} ms | heap_buf ${summary.avg_heap_buffers_ms.toFixed(1)} ms | heap_tex ${summary.avg_heap_textures_ms.toFixed(1)} ms`,
+    );
+  }
+  if (summary.peak_vram_used_mb > 0 || summary.min_free_ram_mb > 0) {
+    lines.push(
+      `- **Memoria:** VRAM pico ${summary.peak_vram_used_mb}/${summary.min_vram_budget_mb} MB | Shared pico ${summary.peak_shared_mb} MB | RAM libre min ${summary.min_free_ram_mb} MB | Commit libre min ${summary.min_commit_left_mb} MB`,
+    );
+  }
+  if (summary.findings.length > 0) {
+    lines.push("", "**Hallazgos:**");
+    for (const f of summary.findings) lines.push(`- ${f}`);
+  }
+  lines.push(`- **Recomendacion:** ${summary.recommendation}`);
+  return lines.join("\n");
+}
+
+export function recommendedPresetForVersion(
+  version: VersionEntry,
+  hardware: HardwareInfo | null,
+): string {
+  if (version.capabilities.supports_shaders_cmd) {
+    const vramMb = hardware?.primary_gpu?.dedicated_vram_mb ?? 0;
+    const ramMb = hardware?.total_ram_mb ?? 0;
+    return vramMb >= 11000 && ramMb >= 28000 ? "coolfox-64gb" : "coolfox-8gb";
+  }
+  return hardware?.advisory_preset_id || "rtx3060-8gb-16ram";
+}
+
+export function applyRecommendedPresetToVersion(
+  version: VersionEntry,
+  hardware: HardwareInfo | null,
+): Promise<LauncherConfig> {
+  const presetId = recommendedPresetForVersion(version, hardware);
+  return api.updateVersionConfig({
+    versionId: version.id,
+    name: version.name,
+    profileMode: "preset",
+    presetId,
+    customEnv: version.custom_env,
+    shareDataDir: version.share_data_dir,
+    sharedCacheKey: version.shared_cache_key,
+    preserveNativeToml: version.preserve_native_toml,
+  });
+}

@@ -1,0 +1,566 @@
+use crate::icons::extract_exe_icon_data_url;
+use crate::store::{
+    CliCapabilities, LauncherConfig, ProfileMode, VersionEntry, VersionSourceKind,
+    detect_game_exes, is_inside_victory_repo, now_epoch_secs,
+};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::Read;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Locates `release` and optional `diag` Victory executables inside a folder or directly from an `.exe` path.
+pub fn discover_executables(input: &Path) -> Result<(PathBuf, PathBuf, Option<PathBuf>), String> {
+    if input.is_file() {
+        let name = input
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "Nombre de ejecutable invalido".to_owned())?;
+        if !name.eq_ignore_ascii_case("victory.exe") && !name.to_ascii_lowercase().ends_with(".exe") {
+            return Err("El archivo seleccionado no es un ejecutable .exe".to_owned());
+        }
+        let parent = input.parent().unwrap_or(input);
+        // Check common sibling structure (`bin/release/victory.exe` -> root & `bin/diag/victory.exe`)
+        let root_dir = if parent.file_name().is_some_and(|n| n == "release" || n == "diag") {
+            parent
+                .parent()
+                .and_then(|p| {
+                    if p.file_name().is_some_and(|n| n == "bin" || n == "target") {
+                        p.parent()
+                    } else {
+                        Some(p)
+                    }
+                })
+                .unwrap_or(parent)
+        } else {
+            parent
+        };
+        let sibling_diag = [
+            root_dir.join("bin").join("diag").join("victory.exe"),
+            root_dir.join("target").join("diag").join("victory.exe"),
+            root_dir.join("diag").join("victory.exe"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file() && p != input);
+        return Ok((root_dir.to_path_buf(), input.to_path_buf(), sibling_diag));
+    }
+
+    if !input.is_dir() {
+        return Err(format!("No existe la ruta {}", input.display()));
+    }
+
+    // Handle zip wrapper single directory if extracted (`folder/victory-amigo-rtx3060-v3/...`)
+    let search_roots = candidate_roots(input);
+    for root in &search_roots {
+        let release_candidates = [
+            root.join("bin").join("release").join("victory.exe"),
+            root.join("target").join("release").join("victory.exe"),
+            root.join("release").join("victory.exe"),
+            root.join("victory.exe"),
+        ];
+        if let Some(release) = release_candidates.into_iter().find(|p| p.is_file()) {
+            let diag = [
+                root.join("bin").join("diag").join("victory.exe"),
+                root.join("target").join("diag").join("victory.exe"),
+                root.join("diag").join("victory.exe"),
+            ]
+            .into_iter()
+            .find(|p| p.is_file() && *p != release);
+            return Ok((root.clone(), release, diag));
+        }
+    }
+
+    Err(format!(
+        "No se encontro `victory.exe` en {} (ni en bin\\release\\ o target\\release\\)",
+        input.display()
+    ))
+}
+
+fn candidate_roots(dir: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![dir.to_path_buf()];
+    if let Ok(entries) = fs::read_dir(dir) {
+        let subdirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        if subdirs.len() == 1 {
+            roots.push(subdirs[0].clone());
+        }
+    }
+    roots
+}
+
+pub fn file_sha256_short(path: &Path) -> Result<String, String> {
+    let mut f = File::open(path).map_err(|e| format!("No se pudo abrir {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("Error leyendo {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let hex: String = hasher
+        .finalize()
+        .iter()
+        .take(8)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(hex)
+}
+
+/// Parses `--help` outputs of any Victory build without assuming fork-specific flags exist.
+pub fn parse_cli_help(
+    version_out: &str,
+    root_help: &str,
+    translate_help: &str,
+    run_help: &str,
+) -> CliCapabilities {
+    let first_line = version_out
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("victory")
+        .to_owned();
+    let has = |haystack: &str, needle: &str| haystack.contains(needle);
+    let has_subcommand = |help: &str, name: &str| {
+        help.lines().any(|line| {
+            let t = line.trim_start();
+            t == name || t.starts_with(&format!("{name} ")) || t.starts_with(&format!("{name}\t"))
+        })
+    };
+    let shaders_sub = has_subcommand(root_help, "shaders");
+    let warm_sub = has_subcommand(root_help, "warm");
+    CliCapabilities {
+        version_banner: first_line,
+        supports_translate: has(root_help, "translate"),
+        supports_warm: has(translate_help, "--warm"),
+        supports_precompile: has(translate_help, "--precompile"),
+        supports_no_gpu: has(translate_help, "--no-gpu"),
+        supports_jobs: has(translate_help, "--jobs") || shaders_sub,
+        supports_validate: has(translate_help, "--validate"),
+        supports_run_execute: has(run_help, "--execute"),
+        supports_console_model: has(run_help, "--console"),
+        supports_strict: has(run_help, "--strict"),
+        supports_config: has(root_help, "config"),
+        supports_translate_paths: Some(
+            has(translate_help, "[PATHS]") || has(translate_help, "<PATHS>") || shaders_sub,
+        ),
+        supports_shaders_cmd: Some(shaders_sub),
+        supports_warm_cmd: Some(warm_sub),
+    }
+}
+
+fn run_help_probe(exe: &Path, args: &[&str]) -> String {
+    let out = Command::new(exe)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    match out {
+        Ok(o) => {
+            let stdout = String::from_utf8_lossy(&o.stdout);
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            if stdout.trim().is_empty() {
+                stderr.into_owned()
+            } else {
+                stdout.into_owned()
+            }
+        }
+        Err(_) => String::new(),
+    }
+}
+
+pub fn probe_cli_capabilities(exe: &Path) -> CliCapabilities {
+    let ver = run_help_probe(exe, &["--version"]);
+    let root = run_help_probe(exe, &["--help"]);
+    let translate = if root.contains("translate") {
+        run_help_probe(exe, &["translate", "--help"])
+    } else {
+        String::new()
+    };
+    let run = if root.contains("run") {
+        run_help_probe(exe, &["run", "--help"])
+    } else {
+        String::new()
+    };
+    parse_cli_help(&ver, &root, &translate, &run)
+}
+
+pub fn sanitize_id(raw: &str, suffix: &str) -> String {
+    let slug: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .collect();
+    let trimmed = slug.trim_matches('-');
+    let base = if trimmed.is_empty() { "victory" } else { trimmed };
+    let short_base: String = base.chars().take(28).collect();
+    format!("{}-{}", short_base.trim_end_matches('-'), &suffix[..suffix.len().min(8)])
+}
+
+fn unique_version_id(cfg: &LauncherConfig, raw_name: &str, sha: &str) -> String {
+    let base = sanitize_id(raw_name, sha);
+    if !cfg.versions.iter().any(|v| v.id == base) {
+        return base;
+    }
+    for n in 2..999 {
+        let candidate = format!("{base}-{n}");
+        if !cfg.versions.iter().any(|v| v.id == candidate) {
+            return candidate;
+        }
+    }
+    format!("{base}-{}", now_epoch_secs())
+}
+
+/// Registers an existing folder or `victory.exe` by reference without touching its directory,
+/// or extracts a `.zip` package safely into `%LOCALAPPDATA%\victory-launcher\versions\<id>\`.
+pub fn import_version(
+    home: &Path,
+    cfg: &mut LauncherConfig,
+    source_path: &Path,
+    display_name: Option<String>,
+) -> Result<VersionEntry, String> {
+    let is_zip = source_path.is_file()
+        && source_path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+
+    let (source_kind, scan_target, fallback_name) = if is_zip {
+        let raw_name = source_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("imported-zip")
+            .to_owned();
+        let zip_sha = file_sha256_short(source_path)?;
+        let extract_id = unique_version_id(cfg, &raw_name, &zip_sha);
+        let extract_dir = home.join("versions").join(&extract_id);
+        extract_zip_safely(source_path, &extract_dir)?;
+        (VersionSourceKind::ImportedZip, extract_dir, raw_name)
+    } else {
+        let default_name = source_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.eq_ignore_ascii_case("victory"))
+            .or_else(|| source_path.file_name().and_then(|s| s.to_str()))
+            .unwrap_or("Victory Fork")
+            .to_owned();
+        (VersionSourceKind::Reference, source_path.to_path_buf(), default_name)
+    };
+
+    let (root_dir, release_exe, diag_exe) = discover_executables(&scan_target)?;
+    let sha256 = file_sha256_short(&release_exe)?;
+    let name = display_name
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_name);
+
+    let id = if matches!(source_kind, VersionSourceKind::ImportedZip) {
+        root_dir
+            .parent()
+            .and_then(|_| scan_target.file_name())
+            .and_then(|s| s.to_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| unique_version_id(cfg, &name, &sha256))
+    } else {
+        unique_version_id(cfg, &name, &sha256)
+    };
+
+    let capabilities = probe_cli_capabilities(&release_exe);
+    let has_local_toml = root_dir.join("victory.toml").is_file();
+    let icon_data_url = extract_exe_icon_data_url(&release_exe);
+
+    let entry = VersionEntry {
+        id: id.clone(),
+        name,
+        source_kind,
+        root_dir: root_dir.to_string_lossy().into_owned(),
+        release_exe: release_exe.to_string_lossy().into_owned(),
+        diag_exe: diag_exe.map(|p| p.to_string_lossy().into_owned()),
+        sha256,
+        has_local_toml,
+        capabilities,
+        profile_mode: ProfileMode::Native,
+        preset_id: None,
+        custom_env: Default::default(),
+        share_data_dir: false,
+        shared_cache_key: None,
+        preserve_native_toml: has_local_toml,
+        icon_data_url,
+        added_at_epoch: now_epoch_secs(),
+    };
+
+    let _ = crate::store::sandbox_paths_for(home, &entry, cfg.selected_game_id.as_deref())?;
+    cfg.versions.push(entry.clone());
+    if cfg.selected_version_id.is_none() {
+        cfg.selected_version_id = Some(entry.id.clone());
+    }
+    Ok(entry)
+}
+
+fn extract_zip_safely(zip_path: &Path, dest: &Path) -> Result<(), String> {
+    if dest.exists() {
+        fs::remove_dir_all(dest).map_err(|e| format!("Error limpiando destino {}: {e}", dest.display()))?;
+    }
+    fs::create_dir_all(dest).map_err(|e| format!("Error creando {}: {e}", dest.display()))?;
+
+    let file = File::open(zip_path).map_err(|e| format!("Error abriendo ZIP {}: {e}", zip_path.display()))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("ZIP invalido: {e}"))?;
+
+    for i in 0..archive.len() {
+        let mut item = archive
+            .by_index(i)
+            .map_err(|e| format!("Error leyendo entrada #{i} del ZIP: {e}"))?;
+        let Some(rel) = item.enclosed_name().map(PathBuf::from) else {
+            return Err("Entrada peligrosa (path traversal) detectada en el ZIP".to_owned());
+        };
+        let out_path = dest.join(rel);
+        if item.is_dir() {
+            fs::create_dir_all(&out_path)
+                .map_err(|e| format!("Error creando carpeta {}: {e}", out_path.display()))?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Error creando carpeta {}: {e}", parent.display()))?;
+            }
+            let mut out = File::create(&out_path)
+                .map_err(|e| format!("Error extrayendo {}: {e}", out_path.display()))?;
+            std::io::copy(&mut item, &mut out)
+                .map_err(|e| format!("Error copiando {}: {e}", out_path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiscoveredVersionCandidate {
+    pub name: String,
+    pub path: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiscoveredGameCandidate {
+    pub name: String,
+    pub game_dir: String,
+    pub game_exe: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct LocalDiscoveryResult {
+    pub versions: Vec<DiscoveredVersionCandidate>,
+    pub games: Vec<DiscoveredGameCandidate>,
+}
+
+/// Safely looks in common parent/user folders (1 level deep) for unregistered Victory builds,
+/// `.zip` packages, or extracted Xbox Scarlett/RPF title directories without writing anything.
+pub fn discover_local_candidates(cfg: &LauncherConfig) -> LocalDiscoveryResult {
+    let mut out = LocalDiscoveryResult::default();
+    let mut seen_paths = BTreeSet::new();
+
+    for v in &cfg.versions {
+        seen_paths.insert(v.root_dir.to_ascii_lowercase());
+        seen_paths.insert(v.release_exe.to_ascii_lowercase());
+    }
+    for g in &cfg.games {
+        seen_paths.insert(g.game_dir.to_ascii_lowercase());
+    }
+
+    let mut roots_to_scan: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().skip(1).take(5) {
+            roots_to_scan.push(anc.to_path_buf());
+        }
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+        roots_to_scan.push(profile.join("Desktop"));
+        roots_to_scan.push(profile.join("Downloads"));
+        roots_to_scan.push(profile.join("Escritorio"));
+        roots_to_scan.push(profile.join("Descargas"));
+    }
+    for base in [
+        r"C:\GTAVI",
+        r"D:\GTAVI",
+        r"H:\GTAVI",
+        r"C:\Games",
+        r"D:\Games",
+        r"C:\Juegos",
+        r"D:\Juegos",
+        r"H:\Juegos",
+    ] {
+        roots_to_scan.push(PathBuf::from(base));
+    }
+
+    let mut inspected_dirs = BTreeSet::new();
+    for root in roots_to_scan {
+        if !root.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let lower_p = p.to_string_lossy().to_ascii_lowercase();
+            if lower_p.contains("victory-launcher") || !seen_paths.insert(lower_p.clone()) {
+                continue;
+            }
+            if p.is_file()
+                && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+                && let Some(fname) = p.file_name().and_then(|s| s.to_str())
+                && fname.to_ascii_lowercase().contains("victory")
+            {
+                let stem = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Victory ZIP")
+                    .to_owned();
+                out.versions.push(DiscoveredVersionCandidate {
+                    name: stem,
+                    path: p.to_string_lossy().into_owned(),
+                    kind: "zip".into(),
+                });
+            } else if p.is_dir() && inspected_dirs.insert(lower_p) {
+                if let Ok((vroot, _, _)) = discover_executables(&p) {
+                    let vroot_s = vroot.to_string_lossy().into_owned();
+                    let name = vroot
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Victory")
+                        .to_owned();
+                    out.versions.push(DiscoveredVersionCandidate {
+                        name,
+                        path: vroot_s,
+                        kind: "folder".into(),
+                    });
+                } else if !is_inside_victory_repo(&p) && looks_like_game_dir(&p) {
+                    let exes = detect_game_exes(&p);
+                    if !exes.is_empty() {
+                        let name = p
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Juego")
+                            .to_owned();
+                        out.games.push(DiscoveredGameCandidate {
+                            name,
+                            game_dir: p.to_string_lossy().into_owned(),
+                            game_exe: exes.into_iter().next(),
+                        });
+                    }
+                } else if let Ok(nested) = fs::read_dir(&p) {
+                    for n_entry in nested.flatten().take(12) {
+                        let np = n_entry.path();
+                        let lower_np = np.to_string_lossy().to_ascii_lowercase();
+                        if !np.is_dir() || !seen_paths.insert(lower_np) {
+                            continue;
+                        }
+                        if let Ok((vroot, _, _)) = discover_executables(&np) {
+                            let vroot_s = vroot.to_string_lossy().into_owned();
+                            let name = vroot
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("Victory")
+                                .to_owned();
+                            out.versions.push(DiscoveredVersionCandidate {
+                                name,
+                                path: vroot_s,
+                                kind: "folder".into(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn looks_like_game_dir(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten().take(48) {
+        let p = entry.path();
+        if p.is_file()
+            && let Some(ext) = p.extension().and_then(|e| e.to_str())
+            && (ext.eq_ignore_ascii_case("rpf") || ext.eq_ignore_ascii_case("xvd"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_prober_distinguishes_current_and_minimal_forks() {
+        let current = parse_cli_help(
+            "victory 0.1.0",
+            "Commands:\n  translate\n  run\n  config",
+            "Options:\n  --validate\n  --jobs <N>\n  --warm <PATH>\n  --precompile\n  --no-gpu",
+            "Options:\n  --execute\n  --console <C>\n  --strict",
+        );
+        assert!(current.supports_precompile && current.supports_no_gpu && current.supports_config);
+
+        let minimal_fork = parse_cli_help(
+            "victory-other 0.0.9",
+            "Commands:\n  translate\n  run",
+            "Options:\n  --jobs <N>\n  --warm <PATH>",
+            "Options:\n  --execute",
+        );
+        assert!(minimal_fork.supports_warm);
+        assert!(!minimal_fork.supports_precompile);
+        assert!(!minimal_fork.supports_no_gpu);
+        assert!(!minimal_fork.supports_config);
+    }
+
+    #[test]
+    fn discovers_release_and_diag_in_nested_package_without_mutating_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("fork-pkg");
+        fs::create_dir_all(pkg.join("bin").join("release")).unwrap();
+        fs::create_dir_all(pkg.join("bin").join("diag")).unwrap();
+        fs::write(pkg.join("bin").join("release").join("victory.exe"), b"rel").unwrap();
+        fs::write(pkg.join("bin").join("diag").join("victory.exe"), b"diag").unwrap();
+
+        let (root, rel, diag) = discover_executables(&pkg).unwrap();
+        assert_eq!(root, pkg);
+        assert!(rel.ends_with("release\\victory.exe") || rel.ends_with("release/victory.exe"));
+        assert!(diag.is_some());
+    }
+
+    #[test]
+    fn cli_prober_detects_cool_fox_shaders_and_warm_commands() {
+        let caps = parse_cli_help(
+            "victory 0.1.0",
+            "Commands:\n  run\n  shaders  Translate shaders\n  warm     Precompile pipelines",
+            "",
+            "Options:\n  --execute\n  --console <C>",
+        );
+        assert!(!caps.supports_translate);
+        assert_eq!(caps.supports_shaders_cmd, Some(true));
+        assert_eq!(caps.supports_warm_cmd, Some(true));
+        assert!(caps.supports_run_execute);
+    }
+
+    #[test]
+    fn probes_real_cool_fox_binary_if_present() {
+        let exe = Path::new(r"H:\GTAVI\TexturasBuenas0Rend\cool_fox-f4b48ad\target\release\victory.exe");
+        if !exe.exists() {
+            return;
+        }
+        let caps = probe_cli_capabilities(exe);
+        assert_eq!(caps.supports_shaders_cmd, Some(true));
+        assert_eq!(caps.supports_warm_cmd, Some(true));
+        assert!(caps.supports_run_execute);
+    }
+}

@@ -1,0 +1,49 @@
+name: Release Xen
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  publish-tauri:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run Rust tests before packaging
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build & publish Windows NSIS installer + updater artifacts
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: 'Xen ${{ github.ref_name }}'
+          releaseBody: |
+            ### Descarga para Windows
+            - **Instalador:** descarga y ejecuta `Xen_*_x64-setup.exe`.
+            - **Actualizaciones:** una vez instalado, **Xen** busca e instala futuras versiones automáticamente desde **Ajustes → Launcher y aspecto** o al arrancar.
+          releaseDraft: false
+          prerelease: false
+          args: --bundles nsis
