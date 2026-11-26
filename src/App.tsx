@@ -1,17 +1,38 @@
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { Loader2, UploadCloud } from "lucide-react";
-import { useEffect, useState } from "react";
+import {
+  ArrowUpCircle,
+  Check,
+  ClipboardPaste,
+  Copy,
+  FileText,
+  Flame,
+  FolderOpen,
+  Gamepad2,
+  Layers,
+  Loader2,
+  Pin,
+  Play,
+  ShieldCheck,
+  Sparkles,
+  Square,
+  UploadCloud,
+} from "lucide-react";
+import { AnimatePresence } from "motion/react";
+import { useEffect, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { BottomDock } from "./components/BottomDock";
 import { LogsView } from "./components/LogsView";
 import { PlayView } from "./components/PlayView";
 import { SettingsView } from "./components/SettingsView";
 import { ShadersView } from "./components/ShadersView";
 import { TopBar } from "./components/TopBar";
+import { ContextMenu, type ContextMenuItem } from "./components/ui/ContextMenu";
 import { VersionsView } from "./components/VersionsView";
 import {
   api,
   applyRecommendedPresetToVersion,
   formatError,
+  launchWindowActionLabel,
+  nextLaunchWindowAction,
   subscribeTaskEvents,
 } from "./lib/tauri";
 import {
@@ -64,6 +85,11 @@ export default function App() {
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<number | null>(null);
   const [openGeneralSettingsToken, setOpenGeneralSettingsToken] = useState(0);
+  const [ctxMenu, setCtxMenu] = useState<{
+    x: number;
+    y: number;
+    items: ContextMenuItem[];
+  } | null>(null);
 
   const config = boot?.config ?? null;
   const activeVersion =
@@ -314,9 +340,286 @@ export default function App() {
     await api.cancelActiveTask();
   };
 
+  const handleContextMenu = (e: ReactMouseEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    if (!boot || !config) return;
+
+    const targetEl = e.target as HTMLElement | null;
+    const editable =
+      targetEl instanceof HTMLInputElement || targetEl instanceof HTMLTextAreaElement
+        ? targetEl
+        : null;
+    const selectedText = window.getSelection()?.toString() ?? "";
+    const ctxVersionId = targetEl
+      ?.closest("[data-context-version]")
+      ?.getAttribute("data-context-version");
+    const targetVersion = ctxVersionId
+      ? config.versions.find((v) => v.id === ctxVersionId) ?? null
+      : null;
+
+    const items: ContextMenuItem[] = [];
+
+    if (selectedText) {
+      items.push({
+        type: "action",
+        key: "copy",
+        label: "Copiar texto",
+        icon: <Copy className="h-3.5 w-3.5" />,
+        onSelect: async () => {
+          await navigator.clipboard.writeText(selectedText);
+        },
+      });
+    }
+
+    if (editable && !editable.readOnly && !editable.disabled) {
+      items.push({
+        type: "action",
+        key: "paste",
+        label: "Pegar",
+        icon: <ClipboardPaste className="h-3.5 w-3.5" />,
+        onSelect: async () => {
+          const text = await navigator.clipboard.readText();
+          if (!text) return;
+          const start = editable.selectionStart ?? editable.value.length;
+          const end = editable.selectionEnd ?? editable.value.length;
+          const next =
+            editable.value.slice(0, start) + text + editable.value.slice(end);
+          const proto =
+            editable instanceof HTMLTextAreaElement
+              ? HTMLTextAreaElement.prototype
+              : HTMLInputElement.prototype;
+          Object.getOwnPropertyDescriptor(proto, "value")?.set?.call(
+            editable,
+            next,
+          );
+          editable.dispatchEvent(new Event("input", { bubbles: true }));
+        },
+      });
+    }
+
+    if (targetVersion) {
+      if (items.length > 0) items.push({ type: "separator", key: "sep-ed" });
+      items.push({
+        type: "header",
+        key: `hdr-${targetVersion.id}`,
+        label: targetVersion.name,
+      });
+
+      if (config.selected_version_id !== targetVersion.id) {
+        items.push({
+          type: "action",
+          key: "use-ver",
+          label: "Usar esta versión",
+          tone: "emerald",
+          icon: <Check className="h-3.5 w-3.5" />,
+          onSelect: async () => {
+            const updated = await api.setActiveSelection(
+              config.selected_game_id,
+              targetVersion.id,
+              config.on_game_launch,
+            );
+            handleConfigChange(updated);
+          },
+        });
+      }
+
+      if (targetVersion.profile_mode === "native") {
+        items.push({
+          type: "action",
+          key: "preset-ver",
+          label: "Aplicar preset recomendado",
+          tone: "accent",
+          icon: <Sparkles className="h-3.5 w-3.5" />,
+          onSelect: async () => {
+            const updated = await applyRecommendedPresetToVersion(
+              targetVersion,
+              boot.hardware,
+            );
+            handleConfigChange(updated);
+            setToast(`Preset aplicado a ${targetVersion.name}.`);
+          },
+        });
+      } else {
+        items.push({
+          type: "action",
+          key: "native-ver",
+          label: "Cambiar a Modo Nativo puro",
+          icon: <ShieldCheck className="h-3.5 w-3.5" />,
+          onSelect: async () => {
+            const updated = await api.updateVersionConfig({
+              versionId: targetVersion.id,
+              name: targetVersion.name,
+              profileMode: "native",
+              presetId: null,
+              customEnv: targetVersion.custom_env,
+              shareDataDir: targetVersion.share_data_dir,
+              sharedCacheKey: targetVersion.shared_cache_key,
+              preserveNativeToml: targetVersion.preserve_native_toml,
+            });
+            handleConfigChange(updated);
+            setToast(`${targetVersion.name} ahora usa Modo Nativo puro.`);
+          },
+        });
+      }
+
+      if (
+        targetVersion.capabilities.supports_translate ||
+        targetVersion.capabilities.supports_shaders_cmd ||
+        targetVersion.capabilities.supports_warm_cmd
+      ) {
+        items.push({
+          type: "action",
+          key: "warm-ver",
+          label: "Precalentar shaders",
+          icon: <Flame className="h-3.5 w-3.5 text-amber-300" />,
+          onSelect: async () => {
+            const updated = await api.setActiveSelection(
+              config.selected_game_id,
+              targetVersion.id,
+              config.on_game_launch,
+            );
+            handleConfigChange(updated);
+            setActiveTab("shaders");
+          },
+        });
+      }
+
+      items.push({
+        type: "action",
+        key: "dir-ver",
+        label: "Abrir carpeta de build",
+        icon: <FolderOpen className="h-3.5 w-3.5" />,
+        onSelect: () => api.openFolderInExplorer(targetVersion.root_dir),
+      });
+    } else if (!editable) {
+      if (items.length > 0) items.push({ type: "separator", key: "sep-play" });
+      if (activeTaskKind) {
+        items.push({
+          type: "action",
+          key: "stop-task",
+          label: "Detener proceso actual",
+          tone: "danger",
+          icon: <Square className="h-3.5 w-3.5 fill-current" />,
+          onSelect: handleCancelTask,
+        });
+      } else if (activeVersion && activeGame?.game_exe) {
+        items.push({
+          type: "action",
+          key: "play-game",
+          label: `Iniciar ${activeGame.name}`,
+          hint: activeVersion.name,
+          tone: "accent",
+          icon: <Play className="h-3.5 w-3.5 fill-current" />,
+          onSelect: () => handleStartGame(false),
+        });
+      }
+
+      const nextLaunch = nextLaunchWindowAction(config.on_game_launch);
+      items.push({
+        type: "action",
+        key: "cycle-window",
+        label: `Al jugar: ${launchWindowActionLabel(config.on_game_launch)}`,
+        hint: `→ ${launchWindowActionLabel(nextLaunch)}`,
+        icon: <Pin className="h-3.5 w-3.5" />,
+        onSelect: async () => {
+          const updated = await api.setActiveSelection(
+            activeGame?.id ?? null,
+            activeVersion?.id ?? null,
+            nextLaunch,
+          );
+          handleConfigChange(updated);
+        },
+      });
+
+      items.push({ type: "separator", key: "sep-nav" });
+
+      if (activeTab !== "play") {
+        items.push({
+          type: "action",
+          key: "nav-play",
+          label: "Ir a Portada",
+          icon: <Gamepad2 className="h-3.5 w-3.5" />,
+          onSelect: () => setActiveTab("play"),
+        });
+      }
+      if (activeTab !== "versions") {
+        items.push({
+          type: "action",
+          key: "nav-versions",
+          label: "Ir a Versiones",
+          icon: <Layers className="h-3.5 w-3.5" />,
+          onSelect: () => setActiveTab("versions"),
+        });
+      }
+      if (activeTab !== "shaders") {
+        items.push({
+          type: "action",
+          key: "nav-shaders",
+          label: "Ir a Estudio de Shaders",
+          icon: <Flame className="h-3.5 w-3.5" />,
+          onSelect: () => setActiveTab("shaders"),
+        });
+      }
+      if (activeTab !== "logs") {
+        items.push({
+          type: "action",
+          key: "nav-logs",
+          label: "Ir a Logs y diagnóstico",
+          icon: <FileText className="h-3.5 w-3.5" />,
+          onSelect: () => setActiveTab("logs"),
+        });
+      }
+
+      if (sandbox) {
+        items.push({ type: "separator", key: "sep-dirs" });
+        items.push({
+          type: "action",
+          key: "open-cache",
+          label: "Abrir carpeta de caché",
+          hint: `${sandbox.cache_mb} MB`,
+          icon: <FolderOpen className="h-3.5 w-3.5" />,
+          onSelect: () => api.openFolderInExplorer(sandbox.cache_dir),
+        });
+        items.push({
+          type: "action",
+          key: "open-logs",
+          label: "Abrir carpeta de logs",
+          icon: <FolderOpen className="h-3.5 w-3.5" />,
+          onSelect: () => api.openFolderInExplorer(sandbox.logs_dir),
+        });
+      }
+
+      items.push({ type: "separator", key: "sep-upd" });
+      items.push({
+        type: "action",
+        key: "check-updates",
+        label: availableUpdate
+          ? `Instalar Xen v${availableUpdate.version}`
+          : "Buscar actualizaciones",
+        tone: availableUpdate ? "emerald" : "default",
+        icon: <ArrowUpCircle className="h-3.5 w-3.5" />,
+        onSelect: () => {
+          if (availableUpdate) {
+            setOpenGeneralSettingsToken((t) => t + 1);
+            setActiveTab("settings");
+            return;
+          }
+          return handleCheckUpdates();
+        },
+      });
+    }
+
+    if (items.length > 0) {
+      setCtxMenu({ x: e.clientX, y: e.clientY, items });
+    } else {
+      setCtxMenu(null);
+    }
+  };
+
   return (
     <div
       data-accent={config?.accent_theme || "indigo"}
+      onContextMenu={handleContextMenu}
       className="editorial-bg relative flex h-screen w-screen flex-col overflow-hidden text-zinc-100"
     >
       <TopBar
@@ -464,6 +767,17 @@ export default function App() {
         activeTaskKind={activeTaskKind}
         hasAttentionVersions={Boolean(config && config.versions.length === 0)}
       />
+
+      <AnimatePresence>
+        {ctxMenu && (
+          <ContextMenu
+            x={ctxMenu.x}
+            y={ctxMenu.y}
+            items={ctxMenu.items}
+            onClose={() => setCtxMenu(null)}
+          />
+        )}
+      </AnimatePresence>
     </div>
   );
 }

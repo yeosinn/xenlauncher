@@ -273,6 +273,7 @@ export function VersionsView({ config, onConfigChange }: VersionsViewProps) {
               <button
                 key={ver.id}
                 type="button"
+                data-context-version={ver.id}
                 onClick={() => setSelectedId(ver.id)}
                 className={`flex w-full items-center gap-3 rounded-2xl px-3 py-2.5 text-left transition ${
                   isInspected

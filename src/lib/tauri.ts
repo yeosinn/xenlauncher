@@ -217,3 +217,16 @@ export function applyRecommendedPresetToVersion(
     preserveNativeToml: version.preserve_native_toml,
   });
 }
+
+const LAUNCH_WINDOW_ORDER: LaunchWindowAction[] = ["stay", "minimize", "close_ui"];
+
+export function nextLaunchWindowAction(current: LaunchWindowAction): LaunchWindowAction {
+  const idx = LAUNCH_WINDOW_ORDER.indexOf(current);
+  return LAUNCH_WINDOW_ORDER[(idx + 1) % LAUNCH_WINDOW_ORDER.length];
+}
+
+export function launchWindowActionLabel(action: LaunchWindowAction): string {
+  if (action === "stay") return "Mantener abierto";
+  if (action === "minimize") return "Minimizar";
+  return "Ocultar en bandeja";
+}

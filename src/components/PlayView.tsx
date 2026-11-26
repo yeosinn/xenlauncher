@@ -28,6 +28,7 @@ import {
   api,
   applyRecommendedPresetToVersion,
   formatError,
+  nextLaunchWindowAction,
   pickFile,
   pickFolder,
 } from "../lib/tauri";
@@ -264,13 +265,10 @@ export function PlayView({
   };
 
   const cycleLaunchBehavior = () => {
-    const order: LaunchWindowAction[] = ["stay", "minimize", "close_ui"];
-    const idx = order.indexOf(config.on_game_launch);
-    const next = order[(idx + 1) % order.length];
     void handleSelection(
       activeGame?.id ?? null,
       activeVersion?.id ?? null,
-      next,
+      nextLaunchWindowAction(config.on_game_launch),
     );
   };
 
