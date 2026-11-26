@@ -16,14 +16,15 @@ use presets::{
 };
 use process::{ProcessManager, run_invocation};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use store::{
     GameEntry, LaunchWindowAction, LauncherConfig, ProfileMode, SandboxPaths, VersionEntry,
-    VersionSourceKind, detect_game_exes, is_inside_victory_repo, launcher_home_dir, load_config,
-    now_epoch_secs, sandbox_paths_for, save_config,
+    VersionSourceKind, detect_game_exes, dir_size_bytes, is_inside_victory_repo,
+    launcher_home_dir, load_config, now_epoch_secs, sandbox_logs_dir, sandbox_paths_fast,
+    save_config,
 };
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -33,10 +34,29 @@ use versions::{
     sanitize_id,
 };
 
+const SANDBOX_SIZE_TTL_SECS: u64 = 45;
+
+#[derive(Clone, Copy)]
+pub struct SandboxSizeEntry {
+    pub cache_mb: u64,
+    pub data_mb: u64,
+    pub updated_epoch: u64,
+}
+
 pub struct AppState {
     pub home: PathBuf,
     pub config: Mutex<LauncherConfig>,
     pub process: ProcessManager,
+    pub size_cache: Mutex<HashMap<String, SandboxSizeEntry>>,
+}
+
+impl AppState {
+    fn invalidate_size_cache(&self) {
+        self.size_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -73,136 +93,233 @@ pub struct LogFileItem {
 }
 
 #[tauri::command]
-fn get_bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapState, String> {
-    let cfg = state
+async fn get_bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapState, String> {
+    let home_dir = state.home.to_string_lossy().into_owned();
+    let config = state
         .config
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    let is_busy = state.process.is_busy();
+    let hardware = tokio::task::spawn_blocking(probe_hardware)
+        .await
+        .map_err(|e| format!("Error detectando hardware: {e}"))?;
     Ok(BootstrapState {
-        home_dir: state.home.to_string_lossy().into_owned(),
-        config: cfg,
-        hardware: probe_hardware(),
+        home_dir,
+        config,
+        hardware,
         presets: builtin_presets(),
-        is_busy: state.process.is_busy(),
+        is_busy,
     })
 }
 
 #[tauri::command]
-fn refresh_hardware() -> HardwareInfo {
-    probe_hardware()
+async fn refresh_hardware() -> Result<HardwareInfo, String> {
+    tokio::task::spawn_blocking(probe_hardware)
+        .await
+        .map_err(|e| format!("Error refrescando hardware: {e}"))
 }
 
 #[tauri::command]
-fn get_sandbox_info(
+async fn get_sandbox_info(
     state: State<'_, AppState>,
     version_id: String,
     game_id: Option<String>,
+    force_refresh: Option<bool>,
 ) -> Result<SandboxPaths, String> {
-    let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
-    let version = cfg
-        .versions
-        .iter()
-        .find(|v| v.id == version_id)
-        .ok_or_else(|| format!("Version no encontrada: {version_id}"))?;
-    sandbox_paths_for(&state.home, version, game_id.as_deref())
-}
+    let home = state.home.clone();
+    let version = {
+        let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.versions
+            .iter()
+            .find(|v| v.id == version_id)
+            .cloned()
+            .ok_or_else(|| format!("Version no encontrada: {version_id}"))?
+    };
 
-#[tauri::command]
-fn scan_game_exes(game_dir: String) -> Result<ScanGameResult, String> {
-    let dir = Path::new(game_dir.trim());
-    if !dir.is_dir() {
-        return Err(format!("No existe la carpeta del juego: {}", dir.display()));
-    }
-    Ok(ScanGameResult {
-        exes: detect_game_exes(dir),
-        inside_victory_repo: is_inside_victory_repo(dir),
+    let mut sb = tokio::task::spawn_blocking(move || {
+        sandbox_paths_fast(&home, &version, game_id.as_deref())
     })
+    .await
+    .map_err(|e| format!("Error resolviendo sandbox: {e}"))??;
+
+    let cache_key = format!("{}|{}", sb.cache_dir, sb.data_dir);
+    let now = now_epoch_secs();
+    if !force_refresh.unwrap_or(false) {
+        let cached = state
+            .size_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key)
+            .copied();
+        if let Some(entry) = cached
+            && now.saturating_sub(entry.updated_epoch) < SANDBOX_SIZE_TTL_SECS
+        {
+            sb.cache_mb = entry.cache_mb;
+            sb.data_mb = entry.data_mb;
+            return Ok(sb);
+        }
+    }
+
+    let cdir = sb.cache_dir.clone();
+    let ddir = sb.data_dir.clone();
+    let (cache_mb, data_mb) = tokio::task::spawn_blocking(move || {
+        (
+            dir_size_bytes(Path::new(&cdir)) / (1024 * 1024),
+            dir_size_bytes(Path::new(&ddir)) / (1024 * 1024),
+        )
+    })
+    .await
+    .map_err(|e| format!("Error midiendo cache: {e}"))?;
+
+    state.size_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        cache_key,
+        SandboxSizeEntry {
+            cache_mb,
+            data_mb,
+            updated_epoch: now_epoch_secs(),
+        },
+    );
+    sb.cache_mb = cache_mb;
+    sb.data_mb = data_mb;
+    Ok(sb)
 }
 
 #[tauri::command]
-fn upsert_game(state: State<'_, AppState>, mut game: GameEntry) -> Result<LauncherConfig, String> {
+async fn scan_game_exes(game_dir: String) -> Result<ScanGameResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let dir = Path::new(game_dir.trim());
+        if !dir.is_dir() {
+            return Err(format!("No existe la carpeta del juego: {}", dir.display()));
+        }
+        Ok(ScanGameResult {
+            exes: detect_game_exes(dir),
+            inside_victory_repo: is_inside_victory_repo(dir),
+        })
+    })
+    .await
+    .map_err(|e| format!("Error escaneando ejecutables: {e}"))?
+}
+
+#[tauri::command]
+async fn upsert_game(state: State<'_, AppState>, mut game: GameEntry) -> Result<LauncherConfig, String> {
     game.name = game.name.trim().to_owned();
     game.game_dir = game.game_dir.trim().to_owned();
     if game.name.is_empty() {
         return Err("El nombre del juego no puede estar vacio".into());
     }
-    if game.game_dir.is_empty() || !Path::new(&game.game_dir).is_dir() {
+
+    let dir_check = game.game_dir.clone();
+    let need_icon = game.icon_data_url.is_none();
+    let exe_opt = game.game_exe.clone();
+    let (is_dir, in_repo, extracted_icon) = tokio::task::spawn_blocking(move || {
+        let p = Path::new(&dir_check);
+        let ok_dir = p.is_dir();
+        let repo = ok_dir && is_inside_victory_repo(p);
+        let icon = if need_icon {
+            exe_opt.as_deref().and_then(|e| extract_exe_icon_data_url(Path::new(e)))
+        } else {
+            None
+        };
+        (ok_dir, repo, icon)
+    })
+    .await
+    .map_err(|e| format!("Error validando juego: {e}"))?;
+
+    if game.game_dir.is_empty() || !is_dir {
         return Err("Debes seleccionar una carpeta de juego valida".into());
     }
-    if is_inside_victory_repo(Path::new(&game.game_dir)) {
+    if in_repo {
         return Err("La carpeta del juego no puede estar dentro de un repositorio Victory (.victory-root)".into());
     }
     if game.console_model.trim().is_empty() {
         game.console_model = "series-x".into();
     }
-
-    if game.icon_data_url.is_none()
-        && let Some(exe) = &game.game_exe
-    {
-        game.icon_data_url = extract_exe_icon_data_url(Path::new(exe));
+    if game.icon_data_url.is_none() {
+        game.icon_data_url = extracted_icon;
     }
 
-    let mut cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
-    if game.id.trim().is_empty() {
-        let base_id = sanitize_id(&game.name, &format!("{:x}", now_epoch_secs()));
-        let mut candidate = base_id.clone();
-        let mut n = 2usize;
-        while cfg.games.iter().any(|g| g.id == candidate) {
-            candidate = format!("{base_id}-{n}");
-            n += 1;
+    let snapshot = {
+        let mut cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        if game.id.trim().is_empty() {
+            let base_id = sanitize_id(&game.name, &format!("{:x}", now_epoch_secs()));
+            let mut candidate = base_id.clone();
+            let mut n = 2usize;
+            while cfg.games.iter().any(|g| g.id == candidate) {
+                candidate = format!("{base_id}-{n}");
+                n += 1;
+            }
+            game.id = candidate;
         }
-        game.id = candidate;
-    }
 
-    if let Some(existing) = cfg.games.iter_mut().find(|g| g.id == game.id) {
-        if game.cover_path.is_none() {
-            game.cover_path = existing.cover_path.clone();
+        if let Some(existing) = cfg.games.iter_mut().find(|g| g.id == game.id) {
+            if game.cover_path.is_none() {
+                game.cover_path = existing.cover_path.clone();
+            }
+            *existing = game.clone();
+        } else {
+            cfg.games.push(game.clone());
         }
-        *existing = game.clone();
-    } else {
-        cfg.games.push(game.clone());
-    }
-    if cfg.selected_game_id.is_none() {
-        cfg.selected_game_id = Some(game.id);
-    }
+        if cfg.selected_game_id.is_none() {
+            cfg.selected_game_id = Some(game.id);
+        }
+        cfg.clone()
+    };
 
-    save_config(&state.home, &cfg)?;
-    Ok(cfg.clone())
+    let home = state.home.clone();
+    let to_save = snapshot.clone();
+    tokio::task::spawn_blocking(move || save_config(&home, &to_save))
+        .await
+        .map_err(|e| format!("Error guardando juego: {e}"))??;
+    Ok(snapshot)
 }
 
 #[tauri::command]
-fn remove_game(state: State<'_, AppState>, game_id: String) -> Result<LauncherConfig, String> {
-    let mut cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
-    cfg.games.retain(|g| g.id != game_id);
-    if cfg.selected_game_id.as_deref() == Some(&game_id) {
-        cfg.selected_game_id = cfg.games.first().map(|g| g.id.clone());
-    }
-    save_config(&state.home, &cfg)?;
-    Ok(cfg.clone())
+async fn remove_game(state: State<'_, AppState>, game_id: String) -> Result<LauncherConfig, String> {
+    let snapshot = {
+        let mut cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.games.retain(|g| g.id != game_id);
+        if cfg.selected_game_id.as_deref() == Some(&game_id) {
+            cfg.selected_game_id = cfg.games.first().map(|g| g.id.clone());
+        }
+        cfg.clone()
+    };
+    let home = state.home.clone();
+    let to_save = snapshot.clone();
+    tokio::task::spawn_blocking(move || save_config(&home, &to_save))
+        .await
+        .map_err(|e| format!("Error guardando configuracion: {e}"))??;
+    Ok(snapshot)
 }
 
 #[tauri::command]
-fn set_active_selection(
+async fn set_active_selection(
     state: State<'_, AppState>,
     game_id: Option<String>,
     version_id: Option<String>,
     on_game_launch: LaunchWindowAction,
 ) -> Result<LauncherConfig, String> {
-    let mut cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(gid) = game_id
-        && cfg.games.iter().any(|g| g.id == gid)
-    {
-        cfg.selected_game_id = Some(gid);
-    }
-    if let Some(vid) = version_id
-        && cfg.versions.iter().any(|v| v.id == vid)
-    {
-        cfg.selected_version_id = Some(vid);
-    }
-    cfg.on_game_launch = on_game_launch;
-    save_config(&state.home, &cfg)?;
-    Ok(cfg.clone())
+    let snapshot = {
+        let mut cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(gid) = game_id
+            && cfg.games.iter().any(|g| g.id == gid)
+        {
+            cfg.selected_game_id = Some(gid);
+        }
+        if let Some(vid) = version_id
+            && cfg.versions.iter().any(|v| v.id == vid)
+        {
+            cfg.selected_version_id = Some(vid);
+        }
+        cfg.on_game_launch = on_game_launch;
+        cfg.clone()
+    };
+    let home = state.home.clone();
+    let to_save = snapshot.clone();
+    tokio::task::spawn_blocking(move || save_config(&home, &to_save))
+        .await
+        .map_err(|e| format!("Error guardando seleccion: {e}"))??;
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -229,34 +346,45 @@ async fn import_victory_version(
 }
 
 #[tauri::command]
-fn remove_version(
+async fn remove_version(
     state: State<'_, AppState>,
     version_id: String,
     delete_sandbox: bool,
 ) -> Result<LauncherConfig, String> {
-    let mut cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(pos) = cfg.versions.iter().position(|v| v.id == version_id) else {
-        return Err(format!("Version no encontrada: {version_id}"));
+    let (removed, snapshot) = {
+        let mut cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pos) = cfg.versions.iter().position(|v| v.id == version_id) else {
+            return Err(format!("Version no encontrada: {version_id}"));
+        };
+        let removed = cfg.versions.remove(pos);
+        if cfg.selected_version_id.as_deref() == Some(&removed.id) {
+            cfg.selected_version_id = cfg.versions.first().map(|v| v.id.clone());
+        }
+        (removed, cfg.clone())
     };
-    let removed = cfg.versions.remove(pos);
 
-    if matches!(removed.source_kind, VersionSourceKind::ImportedZip) {
-        let ver_dir = state.home.join("versions").join(&removed.id);
-        if ver_dir.is_dir() {
-            let _ = fs::remove_dir_all(ver_dir);
+    let home = state.home.clone();
+    let to_save = snapshot.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        if matches!(removed.source_kind, VersionSourceKind::ImportedZip) {
+            let ver_dir = home.join("versions").join(&removed.id);
+            if ver_dir.is_dir() {
+                let _ = fs::remove_dir_all(ver_dir);
+            }
         }
-    }
-    if delete_sandbox {
-        let sb_dir = state.home.join("sandboxes").join(&removed.id);
-        if sb_dir.is_dir() {
-            let _ = fs::remove_dir_all(sb_dir);
+        if delete_sandbox {
+            let sb_dir = home.join("sandboxes").join(&removed.id);
+            if sb_dir.is_dir() {
+                let _ = fs::remove_dir_all(sb_dir);
+            }
         }
-    }
-    if cfg.selected_version_id.as_deref() == Some(&removed.id) {
-        cfg.selected_version_id = cfg.versions.first().map(|v| v.id.clone());
-    }
-    save_config(&state.home, &cfg)?;
-    Ok(cfg.clone())
+        save_config(&home, &to_save)
+    })
+    .await
+    .map_err(|e| format!("Error eliminando version: {e}"))??;
+
+    state.invalidate_size_cache();
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -296,7 +424,7 @@ async fn reprobe_version(
 }
 
 #[tauri::command]
-fn update_version_config(
+async fn update_version_config(
     state: State<'_, AppState>,
     version_id: String,
     name: String,
@@ -307,30 +435,37 @@ fn update_version_config(
     shared_cache_key: Option<String>,
     preserve_native_toml: bool,
 ) -> Result<LauncherConfig, String> {
-    let mut cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(v) = cfg.versions.iter_mut().find(|v| v.id == version_id) else {
-        return Err(format!("Version no encontrada: {version_id}"));
+    let snapshot = {
+        let mut cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(v) = cfg.versions.iter_mut().find(|v| v.id == version_id) else {
+            return Err(format!("Version no encontrada: {version_id}"));
+        };
+        let clean_name = name.trim();
+        if !clean_name.is_empty() {
+            v.name = clean_name.to_owned();
+        }
+        v.profile_mode = profile_mode;
+        v.preset_id = preset_id.filter(|s| !s.trim().is_empty());
+        v.custom_env = custom_env
+            .into_iter()
+            .filter(|(k, val)| !k.trim().is_empty() && !val.trim().is_empty())
+            .map(|(k, val)| (k.trim().to_owned(), val.trim().to_owned()))
+            .collect();
+        v.share_data_dir = share_data_dir;
+        v.shared_cache_key = shared_cache_key.and_then(|s| {
+            let t = s.trim().to_owned();
+            if t.is_empty() { None } else { Some(t) }
+        });
+        v.preserve_native_toml = preserve_native_toml;
+        cfg.clone()
     };
-    let clean_name = name.trim();
-    if !clean_name.is_empty() {
-        v.name = clean_name.to_owned();
-    }
-    v.profile_mode = profile_mode;
-    v.preset_id = preset_id.filter(|s| !s.trim().is_empty());
-    v.custom_env = custom_env
-        .into_iter()
-        .filter(|(k, val)| !k.trim().is_empty() && !val.trim().is_empty())
-        .map(|(k, val)| (k.trim().to_owned(), val.trim().to_owned()))
-        .collect();
-    v.share_data_dir = share_data_dir;
-    v.shared_cache_key = shared_cache_key.and_then(|s| {
-        let t = s.trim().to_owned();
-        if t.is_empty() { None } else { Some(t) }
-    });
-    v.preserve_native_toml = preserve_native_toml;
 
-    save_config(&state.home, &cfg)?;
-    Ok(cfg.clone())
+    let home = state.home.clone();
+    let to_save = snapshot.clone();
+    tokio::task::spawn_blocking(move || save_config(&home, &to_save))
+        .await
+        .map_err(|e| format!("Error guardando ajustes de version: {e}"))??;
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -348,7 +483,7 @@ async fn start_warm_shaders(
         return Err("Ya hay un proceso de Victory ejecutandose".into());
     }
 
-    let (version, game, sandbox) = {
+    let (home, version, game, gid) = {
         let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
         let version = cfg
             .versions
@@ -356,11 +491,19 @@ async fn start_warm_shaders(
             .find(|v| v.id == req.version_id)
             .cloned()
             .ok_or_else(|| "Debes seleccionar una version de Victory".to_owned())?;
-        let gid = req.game_id.as_deref().or(cfg.selected_game_id.as_deref());
-        let game = gid.and_then(|id| cfg.games.iter().find(|g| g.id == id).cloned());
-        let sandbox = sandbox_paths_for(&state.home, &version, gid)?;
-        (version, game, sandbox)
+        let gid = req.game_id.clone().or_else(|| cfg.selected_game_id.clone());
+        let game = gid
+            .as_deref()
+            .and_then(|id| cfg.games.iter().find(|g| g.id == id).cloned());
+        (state.home.clone(), version, game, gid)
     };
+    let ver_sb = version.clone();
+    let sandbox = tokio::task::spawn_blocking(move || {
+        sandbox_paths_fast(&home, &ver_sb, gid.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Error preparando sandbox: {e}"))??;
+    state.invalidate_size_cache();
 
     let inv = build_translate_invocation(&version, game.as_ref(), &sandbox, &req)?;
     let ts = now_epoch_secs();
@@ -421,9 +564,10 @@ async fn start_run_game(
             .find(|g| g.id == game_id)
             .cloned()
             .ok_or_else(|| "Debes seleccionar un juego configurado".to_owned())?;
-        let sandbox = sandbox_paths_for(&state.home, &version, Some(&game.id))?;
+        let sandbox = sandbox_paths_fast(&state.home, &version, Some(&game.id))?;
         (version, game, sandbox, cfg.on_game_launch.clone())
     };
+    state.invalidate_size_cache();
 
     let inv = build_run_invocation(&version, &game, &sandbox, diag_mode)?;
     let ts = now_epoch_secs();
@@ -508,58 +652,71 @@ fn collect_logs_in_dir(dir: &Path, items: &mut Vec<LogFileItem>, seen: &mut BTre
 }
 
 #[tauri::command]
-fn list_version_logs(
+async fn list_version_logs(
     state: State<'_, AppState>,
     version_id: Option<String>,
 ) -> Result<Vec<LogFileItem>, String> {
-    let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
-    let mut items = Vec::new();
-    let mut seen = BTreeSet::new();
+    let home = state.home.clone();
+    let cfg = state
+        .config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
 
-    if let Some(vid) = version_id.as_deref()
-        && let Some(ver) = cfg.versions.iter().find(|v| v.id == vid)
-    {
-        if let Ok(sb) = sandbox_paths_for(&state.home, ver, cfg.selected_game_id.as_deref()) {
-            collect_logs_in_dir(Path::new(&sb.logs_dir), &mut items, &mut seen);
-        }
-        collect_logs_in_dir(&Path::new(&ver.root_dir).join("logs"), &mut items, &mut seen);
-        collect_logs_in_dir(Path::new(&ver.root_dir), &mut items, &mut seen);
-    } else {
-        for ver in &cfg.versions {
-            let logs_dir = state.home.join("sandboxes").join(&ver.id).join("logs");
-            collect_logs_in_dir(&logs_dir, &mut items, &mut seen);
-        }
-    }
+    tokio::task::spawn_blocking(move || {
+        let mut items = Vec::new();
+        let mut seen = BTreeSet::new();
 
-    items.sort_by(|a, b| b.modified_epoch.cmp(&a.modified_epoch));
-    Ok(items)
+        if let Some(vid) = version_id.as_deref()
+            && let Some(ver) = cfg.versions.iter().find(|v| v.id == vid)
+        {
+            collect_logs_in_dir(&sandbox_logs_dir(&home, ver), &mut items, &mut seen);
+            collect_logs_in_dir(&Path::new(&ver.root_dir).join("logs"), &mut items, &mut seen);
+            collect_logs_in_dir(Path::new(&ver.root_dir), &mut items, &mut seen);
+        } else {
+            for ver in &cfg.versions {
+                collect_logs_in_dir(&sandbox_logs_dir(&home, ver), &mut items, &mut seen);
+            }
+        }
+
+        items.sort_by(|a, b| b.modified_epoch.cmp(&a.modified_epoch));
+        Ok(items)
+    })
+    .await
+    .map_err(|e| format!("Error listando logs: {e}"))?
 }
 
 #[tauri::command]
-fn analyze_log(path: String) -> Result<LogSummary, String> {
-    parse_log_file(Path::new(path.trim()))
+async fn analyze_log(path: String) -> Result<LogSummary, String> {
+    tokio::task::spawn_blocking(move || parse_log_file(Path::new(path.trim())))
+        .await
+        .map_err(|e| format!("Error analizando log: {e}"))?
 }
 
 #[tauri::command]
-fn save_hashes_file(path: String, hashes: Vec<String>) -> Result<usize, String> {
-    let target = Path::new(path.trim());
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Error creando carpeta {}: {e}", parent.display()))?;
-    }
-    let unique: BTreeSet<String> = hashes
-        .into_iter()
-        .map(|h| h.trim().to_owned())
-        .filter(|h| !h.is_empty())
-        .collect();
-    let count = unique.len();
-    let mut content = unique.into_iter().collect::<Vec<_>>().join("\n");
-    if !content.is_empty() {
-        content.push('\n');
-    }
-    fs::write(target, content.as_bytes())
-        .map_err(|e| format!("Error guardando {}: {e}", target.display()))?;
-    Ok(count)
+async fn save_hashes_file(path: String, hashes: Vec<String>) -> Result<usize, String> {
+    tokio::task::spawn_blocking(move || {
+        let target = Path::new(path.trim());
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Error creando carpeta {}: {e}", parent.display()))?;
+        }
+        let unique: BTreeSet<String> = hashes
+            .into_iter()
+            .map(|h| h.trim().to_owned())
+            .filter(|h| !h.is_empty())
+            .collect();
+        let count = unique.len();
+        let mut content = unique.into_iter().collect::<Vec<_>>().join("\n");
+        if !content.is_empty() {
+            content.push('\n');
+        }
+        fs::write(target, content.as_bytes())
+            .map_err(|e| format!("Error guardando {}: {e}", target.display()))?;
+        Ok(count)
+    })
+    .await
+    .map_err(|e| format!("Error guardando hashes: {e}"))?
 }
 
 #[tauri::command]
@@ -609,39 +766,62 @@ fn restore_launcher_window(app: AppHandle) {
 }
 
 #[tauri::command]
-fn set_accent_theme(state: State<'_, AppState>, theme: String) -> Result<LauncherConfig, String> {
+async fn set_accent_theme(state: State<'_, AppState>, theme: String) -> Result<LauncherConfig, String> {
     let clean = match theme.as_str() {
         "emerald" | "amber" | "crimson" | "indigo" => theme,
         _ => "indigo".into(),
     };
-    let mut cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
-    cfg.accent_theme = clean;
-    save_config(&state.home, &cfg)?;
-    Ok(cfg.clone())
+    let snapshot = {
+        let mut cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.accent_theme = clean;
+        cfg.clone()
+    };
+    let home = state.home.clone();
+    let to_save = snapshot.clone();
+    tokio::task::spawn_blocking(move || save_config(&home, &to_save))
+        .await
+        .map_err(|e| format!("Error guardando tema: {e}"))??;
+    Ok(snapshot)
 }
 
 #[tauri::command]
-fn set_game_cover(
+async fn set_game_cover(
     state: State<'_, AppState>,
     game_id: String,
     image_path: Option<String>,
 ) -> Result<LauncherConfig, String> {
-    let stored = match image_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(p) => Some(save_game_cover(&state.home, &game_id, Path::new(p))?),
-        None => None,
+    let home = state.home.clone();
+    let gid = game_id.clone();
+    let stored = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
+        match image_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => Ok(Some(save_game_cover(&home, &gid, Path::new(p))?)),
+            None => Ok(None),
+        }
+    })
+    .await
+    .map_err(|e| format!("Error guardando portada: {e}"))??;
+
+    let snapshot = {
+        let mut cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(g) = cfg.games.iter_mut().find(|g| g.id == game_id) else {
+            return Err(format!("Juego no encontrado: {game_id}"));
+        };
+        g.cover_path = stored;
+        cfg.clone()
     };
-    let mut cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(g) = cfg.games.iter_mut().find(|g| g.id == game_id) else {
-        return Err(format!("Juego no encontrado: {game_id}"));
-    };
-    g.cover_path = stored;
-    save_config(&state.home, &cfg)?;
-    Ok(cfg.clone())
+    let home2 = state.home.clone();
+    let to_save = snapshot.clone();
+    tokio::task::spawn_blocking(move || save_config(&home2, &to_save))
+        .await
+        .map_err(|e| format!("Error guardando portada: {e}"))??;
+    Ok(snapshot)
 }
 
 #[tauri::command]
-fn get_game_cover_data(cover_path: String) -> Result<String, String> {
-    read_cover_data_url(&cover_path)
+async fn get_game_cover_data(cover_path: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || read_cover_data_url(&cover_path))
+        .await
+        .map_err(|e| format!("Error cargando portada: {e}"))?
 }
 
 #[tauri::command]
@@ -658,7 +838,7 @@ async fn export_shader_cache(
     version_id: String,
     dest_zip: String,
 ) -> Result<u64, String> {
-    let (ver, sb) = {
+    let (home, ver, gid) = {
         let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
         let ver = cfg
             .versions
@@ -666,10 +846,10 @@ async fn export_shader_cache(
             .find(|v| v.id == version_id)
             .cloned()
             .ok_or_else(|| format!("Version no encontrada: {version_id}"))?;
-        let sb = sandbox_paths_for(&state.home, &ver, cfg.selected_game_id.as_deref())?;
-        (ver, sb)
+        (state.home.clone(), ver, cfg.selected_game_id.clone())
     };
     tokio::task::spawn_blocking(move || {
+        let sb = sandbox_paths_fast(&home, &ver, gid.as_deref())?;
         packager::export_shader_cache_zip(&sb, &ver.name, Path::new(&dest_zip))
     })
     .await
@@ -682,18 +862,48 @@ async fn import_shader_cache(
     version_id: String,
     src_zip: String,
 ) -> Result<usize, String> {
-    let sb = {
+    let (home, ver, gid) = {
         let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
         let ver = cfg
             .versions
             .iter()
             .find(|v| v.id == version_id)
+            .cloned()
             .ok_or_else(|| format!("Version no encontrada: {version_id}"))?;
-        sandbox_paths_for(&state.home, ver, cfg.selected_game_id.as_deref())?
+        (state.home.clone(), ver, cfg.selected_game_id.clone())
     };
-    tokio::task::spawn_blocking(move || packager::import_shader_cache_zip(Path::new(&src_zip), &sb))
-        .await
-        .map_err(|e| format!("Error importando cache: {e}"))?
+    let count = tokio::task::spawn_blocking(move || {
+        let sb = sandbox_paths_fast(&home, &ver, gid.as_deref())?;
+        packager::import_shader_cache_zip(Path::new(&src_zip), &sb)
+    })
+    .await
+    .map_err(|e| format!("Error importando cache: {e}"))??;
+    state.invalidate_size_cache();
+    Ok(count)
+}
+
+#[tauri::command]
+async fn backup_version_saves(
+    state: State<'_, AppState>,
+    version_id: String,
+    dest_zip: String,
+) -> Result<u64, String> {
+    let (home, ver, gid) = {
+        let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        let ver = cfg
+            .versions
+            .iter()
+            .find(|v| v.id == version_id)
+            .cloned()
+            .ok_or_else(|| format!("Version no encontrada: {version_id}"))?;
+        (state.home.clone(), ver, cfg.selected_game_id.clone())
+    };
+    tokio::task::spawn_blocking(move || {
+        let sb = sandbox_paths_fast(&home, &ver, gid.as_deref())?;
+        packager::export_saves_zip(&sb, &ver.name, Path::new(&dest_zip))
+    })
+    .await
+    .map_err(|e| format!("Error respaldando partidas: {e}"))?
 }
 
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
@@ -769,6 +979,7 @@ pub fn run() {
             home,
             config: Mutex::new(cfg),
             process: ProcessManager::default(),
+            size_cache: Mutex::new(HashMap::new()),
         })
         .setup(|app| {
             let _ = setup_tray(app);
@@ -805,6 +1016,7 @@ pub fn run() {
             discover_local_builds,
             export_shader_cache,
             import_shader_cache,
+            backup_version_saves,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Xen");
@@ -837,7 +1049,7 @@ mod tests {
         assert!(ver.capabilities.supports_console_model);
         assert!(ver.capabilities.supports_strict);
 
-        let sb = sandbox_paths_for(home.path(), &ver, Some("gta")).unwrap();
+        let sb = store::sandbox_paths_for(home.path(), &ver, Some("gta")).unwrap();
         let game = GameEntry {
             id: "gta".into(),
             name: "Americas".into(),

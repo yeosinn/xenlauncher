@@ -3,12 +3,13 @@ import {
   Copy,
   FileText,
   Flame,
+  GitCompareArrows,
   RefreshCw,
   Save,
   Sparkles,
 } from "lucide-react";
 import { motion } from "motion/react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   api,
   buildLogMarkdownSummary,
@@ -29,6 +30,7 @@ interface LogsViewProps {
   activeVersion: VersionEntry | null;
   activeGame: GameEntry | null;
   preselectedLogPath: string | null;
+  lastFinishedTaskEpoch?: string | null;
   onSendHashesToWarm: (hashesFilePath: string) => void;
   onNavigateShaders: () => void;
   onApplyRecommendedPreset: () => Promise<void>;
@@ -194,24 +196,47 @@ export function LogsView({
   activeVersion,
   activeGame,
   preselectedLogPath,
+  lastFinishedTaskEpoch,
   onSendHashesToWarm,
   onNavigateShaders,
   onApplyRecommendedPreset,
 }: LogsViewProps) {
+  const [viewMode, setViewMode] = useState<"single" | "compare">("single");
   const [logs, setLogs] = useState<LogFileItem[]>([]);
   const [selectedPath, setSelectedPath] = useState<string>("");
   const [summary, setSummary] = useState<LogSummary | null>(null);
+  const [compareAPath, setCompareAPath] = useState<string>("");
+  const [compareBPath, setCompareBPath] = useState<string>("");
+  const [compareASummary, setCompareASummary] = useState<LogSummary | null>(null);
+  const [compareBSummary, setCompareBSummary] = useState<LogSummary | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const summaryCacheRef = useRef<Map<string, LogSummary>>(new Map());
 
-  const runAnalyze = async (path: string) => {
+  const analyzeCached = async (path: string, bypassCache = false): Promise<LogSummary> => {
+    if (!bypassCache) {
+      const hit = summaryCacheRef.current.get(path);
+      if (hit) return hit;
+    }
+    const parsed = await api.analyzeLog(path);
+    summaryCacheRef.current.set(path, parsed);
+    return parsed;
+  };
+
+  const runAnalyze = async (path: string, bypassCache = false) => {
     setSelectedPath(path);
+    const hit = !bypassCache ? summaryCacheRef.current.get(path) : undefined;
+    if (hit) {
+      setSummary(hit);
+      setErrorMsg(null);
+      return;
+    }
     setLoading(true);
     setErrorMsg(null);
     setStatusMsg(null);
     try {
-      setSummary(await api.analyzeLog(path));
+      setSummary(await analyzeCached(path, bypassCache));
     } catch (e) {
       setErrorMsg(formatError(e));
     } finally {
@@ -223,8 +248,16 @@ export function LogsView({
     try {
       const items = await api.listVersionLogs(activeVersion?.id ?? null);
       setLogs(items);
-      if (!selectedPath && !preselectedLogPath && items[0]) {
+      if (items[0] && (!selectedPath || !items.some((x) => x.path === selectedPath)) && !preselectedLogPath) {
         void runAnalyze(items[0].path);
+      }
+      if (!compareAPath && items[1]) {
+        setCompareAPath(items[1].path);
+      } else if (!compareAPath && items[0]) {
+        setCompareAPath(items[0].path);
+      }
+      if (!compareBPath && items[0]) {
+        setCompareBPath(items[0].path);
       }
     } catch (e) {
       setErrorMsg(formatError(e));
@@ -232,8 +265,23 @@ export function LogsView({
   };
 
   useEffect(() => {
+    setSelectedPath("");
     void loadLogList();
-  }, [activeVersion?.id]);
+  }, [activeVersion?.id, lastFinishedTaskEpoch]);
+
+  useEffect(() => {
+    if (viewMode !== "compare") return;
+    if (compareAPath) {
+      void analyzeCached(compareAPath)
+        .then(setCompareASummary)
+        .catch((e) => setErrorMsg(formatError(e)));
+    }
+    if (compareBPath) {
+      void analyzeCached(compareBPath)
+        .then(setCompareBSummary)
+        .catch((e) => setErrorMsg(formatError(e)));
+    }
+  }, [viewMode, compareAPath, compareBPath]);
 
   useEffect(() => {
     if (preselectedLogPath) {
@@ -296,7 +344,24 @@ export function LogsView({
           <div className="flex items-center gap-1">
             <button
               type="button"
-              onClick={() => void loadLogList()}
+              onClick={() => setViewMode((m) => (m === "single" ? "compare" : "single"))}
+              title="Comparar dos sesiones A vs B"
+              className={`flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition ${
+                viewMode === "compare"
+                  ? "bg-indigo-500/25 text-indigo-100"
+                  : "text-zinc-300 hover:bg-white/[0.08]"
+              }`}
+            >
+              <GitCompareArrows className="h-3.5 w-3.5" />
+              A/B
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                summaryCacheRef.current.clear();
+                void loadLogList();
+                if (selectedPath) void runAnalyze(selectedPath, true);
+              }}
               title="Refrescar"
               className="rounded-lg p-1.5 text-zinc-400 hover:bg-white/[0.07] hover:text-white"
             >
@@ -315,14 +380,26 @@ export function LogsView({
 
         <div className="flex-1 space-y-1 overflow-y-auto px-2.5 pb-24">
           {logs.map((l) => {
-            const selected = selectedPath === l.path;
+            const selected = viewMode === "single" && selectedPath === l.path;
+            const isA = viewMode === "compare" && compareAPath === l.path;
+            const isB = viewMode === "compare" && compareBPath === l.path;
             return (
               <button
                 key={l.path}
                 type="button"
-                onClick={() => void runAnalyze(l.path)}
+                onClick={() => {
+                  if (viewMode === "compare") {
+                    if (!compareAPath) setCompareAPath(l.path);
+                    else if (compareBPath !== l.path) {
+                      setCompareAPath(compareBPath);
+                      setCompareBPath(l.path);
+                    }
+                  } else {
+                    void runAnalyze(l.path);
+                  }
+                }}
                 className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left transition ${
-                  selected
+                  selected || isA || isB
                     ? "bg-white/[0.1] text-white"
                     : "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
                 }`}
@@ -332,6 +409,7 @@ export function LogsView({
                   <p className="truncate text-xs font-medium">{l.name}</p>
                   <p className="truncate text-[10px] text-zinc-500 tabular-nums">
                     {formatBytes(l.size_bytes)}
+                    {isA ? " · A" : isB ? " · B" : ""}
                   </p>
                 </div>
               </button>
@@ -359,7 +437,172 @@ export function LogsView({
           </div>
         )}
 
-        {!summary ? (
+        {viewMode === "compare" ? (
+          <div className="max-w-3xl space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h1 className="text-lg font-semibold text-white">
+                  Comparador A vs B
+                </h1>
+                <p className="mt-0.5 text-xs text-zinc-400">
+                  Elige dos sesiones en la lista o abajo para comparar FPS, copy-back y descartes.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setViewMode("single")}
+                className="rounded-xl border border-white/[0.1] bg-white/[0.05] px-3.5 py-2 text-xs text-zinc-200 hover:bg-white/[0.1]"
+              >
+                Volver a análisis
+              </button>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <label className="block space-y-1.5 text-xs">
+                <span className="font-medium text-zinc-400">Sesión A (Base)</span>
+                <select
+                  value={compareAPath}
+                  onChange={(e) => setCompareAPath(e.target.value)}
+                  className="w-full rounded-xl border border-white/[0.1] bg-black/50 px-3 py-2 text-xs text-white outline-none"
+                >
+                  {logs.map((l) => (
+                    <option key={l.path} value={l.path}>
+                      {l.name} ({formatBytes(l.size_bytes)})
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="block space-y-1.5 text-xs">
+                <span className="font-medium text-zinc-400">Sesión B (Nueva)</span>
+                <select
+                  value={compareBPath}
+                  onChange={(e) => setCompareBPath(e.target.value)}
+                  className="w-full rounded-xl border border-white/[0.1] bg-black/50 px-3 py-2 text-xs text-white outline-none"
+                >
+                  {logs.map((l) => (
+                    <option key={l.path} value={l.path}>
+                      {l.name} ({formatBytes(l.size_bytes)})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            {compareASummary && compareBSummary ? (
+              <div className="overflow-hidden rounded-3xl border border-white/[0.08] bg-white/[0.03] text-xs tabular-nums">
+                <div className="grid grid-cols-4 border-b border-white/[0.06] px-5 py-3 font-semibold text-zinc-400">
+                  <span>Métrica</span>
+                  <span>A · {compareASummary.file_name}</span>
+                  <span>B · {compareBSummary.file_name}</span>
+                  <span>Diferencia (B vs A)</span>
+                </div>
+                {(
+                  [
+                    {
+                      label: "FPS promedio",
+                      a: compareASummary.avg_fps,
+                      b: compareBSummary.avg_fps,
+                      unit: " FPS",
+                      higherBetter: true,
+                    },
+                    {
+                      label: "Frame medio",
+                      a: compareASummary.avg_frame_ms,
+                      b: compareBSummary.avg_frame_ms,
+                      unit: " ms",
+                      higherBetter: false,
+                    },
+                    {
+                      label: "GPU media",
+                      a: compareASummary.avg_gpu_ms,
+                      b: compareBSummary.avg_gpu_ms,
+                      unit: " ms",
+                      higherBetter: false,
+                    },
+                    {
+                      label: "Copy-back medio",
+                      a: compareASummary.avg_copy_back_ms,
+                      b: compareBSummary.avg_copy_back_ms,
+                      unit: " ms",
+                      higherBetter: false,
+                    },
+                    {
+                      label: "Espera card máx",
+                      a: compareASummary.card_wait_ms ?? 0,
+                      b: compareBSummary.card_wait_ms ?? 0,
+                      unit: " ms",
+                      higherBetter: false,
+                    },
+                    {
+                      label: "Draws descartados",
+                      a: compareASummary.max_dropped_pipeline,
+                      b: compareBSummary.max_dropped_pipeline,
+                      unit: "",
+                      higherBetter: false,
+                      integer: true,
+                    },
+                    {
+                      label: "VRAM pico",
+                      a: compareASummary.peak_vram_used_mb,
+                      b: compareBSummary.peak_vram_used_mb,
+                      unit: " MB",
+                      higherBetter: false,
+                      integer: true,
+                    },
+                  ] as {
+                    label: string;
+                    a: number;
+                    b: number;
+                    unit: string;
+                    higherBetter: boolean;
+                    integer?: boolean;
+                  }[]
+                ).map((row) => {
+                  const diff = row.b - row.a;
+                  const good = row.higherBetter ? diff > 0.05 : diff < -0.05;
+                  const bad = row.higherBetter ? diff < -0.05 : diff > 0.05;
+                  const fmt = (n: number) =>
+                    row.integer ? Math.round(n).toLocaleString() : n.toFixed(1);
+                  const sign = diff > 0 ? "+" : "";
+                  return (
+                    <div
+                      key={row.label}
+                      className="grid grid-cols-4 items-center border-b border-white/[0.05] px-5 py-3 last:border-b-0"
+                    >
+                      <span className="text-zinc-400">{row.label}</span>
+                      <span className="text-zinc-200">
+                        {fmt(row.a)}
+                        {row.unit}
+                      </span>
+                      <span className="font-medium text-white">
+                        {fmt(row.b)}
+                        {row.unit}
+                      </span>
+                      <span
+                        className={`font-semibold ${
+                          good
+                            ? "text-emerald-300"
+                            : bad
+                              ? "text-rose-300"
+                              : "text-zinc-400"
+                        }`}
+                      >
+                        {sign}
+                        {fmt(diff)}
+                        {row.unit}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="py-12 text-center text-xs text-zinc-400">
+                Selecciona dos archivos de log arriba para comparar.
+              </p>
+            )}
+          </div>
+        ) : !summary ? (
           <div className="flex h-full flex-col items-center justify-center text-center">
             <Activity className="mb-3 h-8 w-8 text-zinc-600" />
             <p className="text-sm font-medium text-zinc-300">

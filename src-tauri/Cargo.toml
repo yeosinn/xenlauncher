@@ -1,6 +1,6 @@
 [package]
 name = "xen-launcher"
-version = "0.1.0"
+version = "0.2.0"
 description = "Minimalist multi-version launcher, shader prewarmer and diagnostics studio for Xen"
 authors = ["yeosinn", "Xen Contributors"]
 edition = "2024"

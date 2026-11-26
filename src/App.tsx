@@ -64,6 +64,7 @@ export default function App() {
   const [sandbox, setSandbox] = useState<SandboxPaths | null>(null);
 
   const [activeTaskKind, setActiveTaskKind] = useState<string | null>(null);
+  const [visitedTabs, setVisitedTabs] = useState<DockTab[]>(["play"]);
   const [outputLines, setOutputLines] = useState<string[]>([]);
   const [warmProgress, setWarmProgress] = useState<WarmProgressEvent | null>(
     null,
@@ -104,17 +105,24 @@ export default function App() {
   const refreshSandbox = async (
     versionId: string | undefined,
     gameId: string | undefined,
+    forceRefresh = false,
   ) => {
     if (!versionId) {
       setSandbox(null);
       return;
     }
     try {
-      setSandbox(await api.getSandboxInfo(versionId, gameId ?? null));
+      setSandbox(await api.getSandboxInfo(versionId, gameId ?? null, forceRefresh));
     } catch {
       setSandbox(null);
     }
   };
+
+  useEffect(() => {
+    setVisitedTabs((prev) =>
+      prev.includes(activeTab) ? prev : [...prev, activeTab],
+    );
+  }, [activeTab]);
 
   useEffect(() => {
     void api
@@ -284,7 +292,7 @@ export default function App() {
             `Ejecución terminada (código ${ev.exit_code}). Puedes ver el análisis en Logs.`,
           );
         }
-        void refreshSandbox(activeVersion?.id, activeGame?.id);
+        void refreshSandbox(activeVersion?.id, activeGame?.id, true);
       },
     }).then((list) => {
       if (disposed) {
@@ -675,7 +683,7 @@ export default function App() {
           </div>
         ) : (
           <>
-            {activeTab === "play" && (
+            <div className={activeTab === "play" ? "h-full w-full" : "hidden"}>
               <PlayView
                 config={config}
                 hardware={boot.hardware}
@@ -695,67 +703,76 @@ export default function App() {
                   setActiveTab("logs");
                 }}
               />
+            </div>
+
+            {visitedTabs.includes("versions") && (
+              <div className={activeTab === "versions" ? "h-full w-full" : "hidden"}>
+                <VersionsView
+                  config={config}
+                  onConfigChange={handleConfigChange}
+                />
+              </div>
             )}
 
-            {activeTab === "versions" && (
-              <VersionsView
-                config={config}
-                onConfigChange={handleConfigChange}
-              />
+            {visitedTabs.includes("shaders") && (
+              <div className={activeTab === "shaders" ? "h-full w-full" : "hidden"}>
+                <ShadersView
+                  version={activeVersion}
+                  game={activeGame}
+                  hardware={boot.hardware}
+                  sandbox={sandbox}
+                  activeTaskKind={activeTaskKind}
+                  warmProgress={warmProgress}
+                  outputLines={outputLines}
+                  suggestedHashesPath={suggestedHashesPath}
+                  onStartWarm={handleStartWarm}
+                  onCancelTask={handleCancelTask}
+                />
+              </div>
             )}
 
-            {activeTab === "shaders" && (
-              <ShadersView
-                version={activeVersion}
-                game={activeGame}
-                hardware={boot.hardware}
-                sandbox={sandbox}
-                activeTaskKind={activeTaskKind}
-                warmProgress={warmProgress}
-                outputLines={outputLines}
-                suggestedHashesPath={suggestedHashesPath}
-                onStartWarm={handleStartWarm}
-                onCancelTask={handleCancelTask}
-              />
+            {visitedTabs.includes("settings") && (
+              <div className={activeTab === "settings" ? "h-full w-full" : "hidden"}>
+                <SettingsView
+                  config={config}
+                  hardware={boot.hardware}
+                  presets={boot.presets}
+                  activeVersion={activeVersion}
+                  onConfigChange={handleConfigChange}
+                  availableUpdate={availableUpdate}
+                  checkingUpdate={checkingUpdate}
+                  installingUpdate={installingUpdate}
+                  updateProgress={updateProgress}
+                  openGeneralToken={openGeneralSettingsToken}
+                  onCheckUpdates={handleCheckUpdates}
+                  onInstallUpdate={handleInstallUpdate}
+                />
+              </div>
             )}
 
-            {activeTab === "settings" && (
-              <SettingsView
-                config={config}
-                hardware={boot.hardware}
-                presets={boot.presets}
-                activeVersion={activeVersion}
-                onConfigChange={handleConfigChange}
-                availableUpdate={availableUpdate}
-                checkingUpdate={checkingUpdate}
-                installingUpdate={installingUpdate}
-                updateProgress={updateProgress}
-                openGeneralToken={openGeneralSettingsToken}
-                onCheckUpdates={handleCheckUpdates}
-                onInstallUpdate={handleInstallUpdate}
-              />
-            )}
-
-            {activeTab === "logs" && (
-              <LogsView
-                activeVersion={activeVersion}
-                activeGame={activeGame}
-                preselectedLogPath={preselectedLogPath}
-                onSendHashesToWarm={(hashesFile) => {
-                  setSuggestedHashesPath(hashesFile);
-                  setActiveTab("shaders");
-                }}
-                onNavigateShaders={() => setActiveTab("shaders")}
-                onApplyRecommendedPreset={async () => {
-                  if (!activeVersion) return;
-                  const updated = await applyRecommendedPresetToVersion(
-                    activeVersion,
-                    boot.hardware,
-                  );
-                  handleConfigChange(updated);
-                  setToast("Preset recomendado aplicado a la versión activa.");
-                }}
-              />
+            {visitedTabs.includes("logs") && (
+              <div className={activeTab === "logs" ? "h-full w-full" : "hidden"}>
+                <LogsView
+                  activeVersion={activeVersion}
+                  activeGame={activeGame}
+                  preselectedLogPath={preselectedLogPath}
+                  lastFinishedTaskEpoch={lastLogPath}
+                  onSendHashesToWarm={(hashesFile) => {
+                    setSuggestedHashesPath(hashesFile);
+                    setActiveTab("shaders");
+                  }}
+                  onNavigateShaders={() => setActiveTab("shaders")}
+                  onApplyRecommendedPreset={async () => {
+                    if (!activeVersion) return;
+                    const updated = await applyRecommendedPresetToVersion(
+                      activeVersion,
+                      boot.hardware,
+                    );
+                    handleConfigChange(updated);
+                    setToast("Preset recomendado aplicado a la versión activa.");
+                  }}
+                />
+              </div>
             )}
           </>
         )}

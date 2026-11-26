@@ -182,19 +182,21 @@ try {{
     )
 }
 
-/// Exports only the pre-warmed shader/pipeline cache directory of a version into a shareable ZIP.
-pub fn export_shader_cache_zip(
-    sandbox: &SandboxPaths,
+fn zip_directory_with_manifest(
+    src_root: &Path,
+    archive_prefix: &str,
+    manifest_name: &str,
+    manifest_kind: &str,
     version_name: &str,
+    empty_err: &str,
     dest_zip: &Path,
 ) -> Result<u64, String> {
-    let cache_root = Path::new(&sandbox.cache_dir);
-    if !cache_root.is_dir() {
-        return Err("Esta version aun no tiene carpeta de cache".into());
+    if !src_root.is_dir() {
+        return Err(empty_err.to_owned());
     }
-    let files = collect_files_recursive(cache_root)?;
+    let files = collect_files_recursive(src_root)?;
     if files.is_empty() {
-        return Err("La cache de shaders esta vacia (precalienta antes de exportar)".into());
+        return Err(empty_err.to_owned());
     }
 
     if let Some(parent) = dest_zip.parent() {
@@ -208,23 +210,23 @@ pub fn export_shader_cache_zip(
     let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
     let manifest = serde_json::json!({
-        "kind": "victory-shader-cache",
+        "kind": manifest_kind,
         "version_name": version_name,
         "file_count": files.len(),
     })
     .to_string();
-    zip.start_file("victory-cache-manifest.json", opts)
+    zip.start_file(manifest_name, opts)
         .map_err(|e| format!("Error escribiendo manifiesto en ZIP: {e}"))?;
     zip.write_all(manifest.as_bytes())
         .map_err(|e| format!("Error escribiendo manifiesto en ZIP: {e}"))?;
 
     for abs in files {
-        let Ok(rel) = abs.strip_prefix(cache_root) else {
+        let Ok(rel) = abs.strip_prefix(src_root) else {
             continue;
         };
         let rel_str = rel.to_string_lossy().replace('\\', "/");
         let bytes = fs::read(&abs).map_err(|e| format!("Error leyendo {}: {e}", abs.display()))?;
-        zip.start_file(format!("cache/{rel_str}"), opts)
+        zip.start_file(format!("{archive_prefix}/{rel_str}"), opts)
             .map_err(|e| format!("Error escribiendo {rel_str} en ZIP: {e}"))?;
         zip.write_all(&bytes)
             .map_err(|e| format!("Error escribiendo {rel_str} en ZIP: {e}"))?;
@@ -233,6 +235,40 @@ pub fn export_shader_cache_zip(
     zip.finish()
         .map_err(|e| format!("Error finalizando ZIP: {e}"))?;
     Ok(fs::metadata(dest_zip).map_or(0, |m| m.len()))
+}
+
+/// Exports only the pre-warmed shader/pipeline cache directory of a version into a shareable ZIP.
+pub fn export_shader_cache_zip(
+    sandbox: &SandboxPaths,
+    version_name: &str,
+    dest_zip: &Path,
+) -> Result<u64, String> {
+    zip_directory_with_manifest(
+        Path::new(&sandbox.cache_dir),
+        "cache",
+        "victory-cache-manifest.json",
+        "victory-shader-cache",
+        version_name,
+        "La cache de shaders esta vacia (precalienta antes de exportar)",
+        dest_zip,
+    )
+}
+
+/// Exports a version's sandbox `data` directory (saves/profiles) into a backup ZIP.
+pub fn export_saves_zip(
+    sandbox: &SandboxPaths,
+    version_name: &str,
+    dest_zip: &Path,
+) -> Result<u64, String> {
+    zip_directory_with_manifest(
+        Path::new(&sandbox.data_dir),
+        "data",
+        "xen-saves-manifest.json",
+        "xen-saves-backup",
+        version_name,
+        "La carpeta de partidas (data) aun no tiene archivos guardados",
+        dest_zip,
+    )
 }
 
 /// Safely imports a shared shader cache ZIP into a version's sandbox cache directory.
@@ -282,10 +318,13 @@ fn collect_files_recursive(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
     let entries = fs::read_dir(dir).map_err(|e| format!("Error leyendo {}: {e}", dir.display()))?;
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
         let p = entry.path();
-        if p.is_dir() {
+        if ft.is_dir() {
             files.extend(collect_files_recursive(&p)?);
-        } else if p.is_file() {
+        } else if ft.is_file() {
             files.push(p);
         }
     }
@@ -381,5 +420,23 @@ mod tests {
             fs::read(dst_cache.join("pipelines").join("early-pipelines.txt")).unwrap(),
             b"abcd\n"
         );
+    }
+
+    #[test]
+    fn exports_saves_zip_backup_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("sb").join("data");
+        fs::create_dir_all(data_dir.join("7952987A")).unwrap();
+        fs::write(data_dir.join("7952987A").join("slot0.sav"), b"save-bytes").unwrap();
+        let sb = SandboxPaths {
+            data_dir: data_dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let out_zip = dir.path().join("saves-backup.zip");
+        let size = export_saves_zip(&sb, "TestBuild", &out_zip).unwrap();
+        assert!(size > 0);
+        let mut ar = zip::ZipArchive::new(File::open(&out_zip).unwrap()).unwrap();
+        assert!(ar.by_name("data/7952987A/slot0.sav").is_ok());
+        assert!(ar.by_name("xen-saves-manifest.json").is_ok());
     }
 }

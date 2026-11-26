@@ -32,6 +32,7 @@ import {
   pickFile,
   pickFolder,
 } from "../lib/tauri";
+import { extractLiveGameTelemetry } from "../lib/liveMetrics";
 import type {
   DockTab,
   GameEntry,
@@ -310,6 +311,7 @@ export function PlayView({
 
   const isRunning = activeTaskKind === "run";
   const isBusyOther = activeTaskKind !== null && !isRunning;
+  const liveTelemetry = isRunning ? extractLiveGameTelemetry(recentLines) : null;
   const canLaunch =
     Boolean(activeVersion) &&
     Boolean(activeGame?.game_exe) &&
@@ -714,6 +716,77 @@ export function PlayView({
           <div className="flex items-center gap-2 rounded-2xl border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-200">
             <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
             <span>{errorMsg}</span>
+          </div>
+        )}
+
+        {isRunning && (
+          <div className="flex flex-wrap items-center gap-4 rounded-2xl border border-emerald-400/20 bg-black/55 px-4 py-2.5 text-xs backdrop-blur-md tabular-nums">
+            <span className="flex items-center gap-1.5 font-semibold text-emerald-300">
+              <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
+              En vivo
+            </span>
+            {liveTelemetry ? (
+              <>
+                <span className="text-zinc-200">
+                  <strong className="text-white">
+                    {liveTelemetry.fps !== null ? liveTelemetry.fps.toFixed(1) : "—"}
+                  </strong>{" "}
+                  FPS
+                </span>
+                <span className="text-zinc-400">
+                  Frame{" "}
+                  <strong className="text-zinc-200">
+                    {liveTelemetry.frameMs !== null ? `${liveTelemetry.frameMs.toFixed(1)} ms` : "—"}
+                  </strong>
+                </span>
+                <span className="text-zinc-400">
+                  GPU{" "}
+                  <strong className="text-zinc-200">
+                    {liveTelemetry.gpuMs !== null ? `${liveTelemetry.gpuMs.toFixed(1)} ms` : "—"}
+                  </strong>
+                </span>
+                <span className="text-zinc-400">
+                  Copy-back{" "}
+                  <strong
+                    className={
+                      (liveTelemetry.copyBackMs ?? 0) >= 60
+                        ? "text-amber-300"
+                        : "text-zinc-200"
+                    }
+                  >
+                    {liveTelemetry.copyBackMs !== null
+                      ? `${liveTelemetry.copyBackMs.toFixed(1)} ms`
+                      : "—"}
+                  </strong>
+                </span>
+                {liveTelemetry.droppedPipeline !== null && (
+                  <span className="text-zinc-400">
+                    Descartados{" "}
+                    <strong className="text-zinc-200">
+                      {liveTelemetry.droppedPipeline}
+                    </strong>
+                  </span>
+                )}
+                {liveTelemetry.freeRamMb !== null && (
+                  <span className="text-zinc-400">
+                    RAM libre{" "}
+                    <strong
+                      className={
+                        liveTelemetry.freeRamMb < 2500
+                          ? "text-rose-300"
+                          : "text-zinc-200"
+                      }
+                    >
+                      {(liveTelemetry.freeRamMb / 1024).toFixed(1)} GB
+                    </strong>
+                  </span>
+                )}
+              </>
+            ) : (
+              <span className="text-zinc-400">
+                Esperando métricas del primer frame...
+              </span>
+            )}
           </div>
         )}
 

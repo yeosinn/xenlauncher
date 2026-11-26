@@ -249,6 +249,22 @@ export function VersionsView({ config, onConfigChange }: VersionsViewProps) {
     }
   };
 
+  const handleBackupSaves = async (ver: VersionEntry) => {
+    setErrorMsg(null);
+    const dest = await pickSaveFile(
+      "Guardar respaldo de partidas (.zip)",
+      `saves-${ver.name.replace(/[^a-zA-Z0-9_-]+/g, "-")}.zip`,
+      [{ name: "ZIP", extensions: ["zip"] }],
+    );
+    if (!dest) return;
+    try {
+      const bytes = await api.backupVersionSaves(ver.id, dest);
+      setStatusMsg(`Respaldo de partidas guardado (${formatBytes(bytes)}).`);
+    } catch (e) {
+      setErrorMsg(formatError(e));
+    }
+  };
+
   return (
     <motion.div
       initial={{ opacity: 0 }}
@@ -558,6 +574,15 @@ export function VersionsView({ config, onConfigChange }: VersionsViewProps) {
                 >
                   <Download className="h-3.5 w-3.5" />
                   Importar caché shaders
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handleBackupSaves(inspected)}
+                  className="flex items-center gap-2 rounded-xl border border-emerald-400/20 bg-emerald-500/10 px-4 py-2.5 text-xs font-medium text-emerald-100 transition hover:bg-emerald-500/20"
+                >
+                  <Archive className="h-3.5 w-3.5 text-emerald-300" />
+                  Respaldar partidas (.zip)
                 </button>
               </div>
             </div>

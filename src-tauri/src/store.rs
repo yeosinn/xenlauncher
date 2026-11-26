@@ -248,11 +248,15 @@ pub fn save_config(home: &Path, cfg: &LauncherConfig) -> Result<(), String> {
     fs::rename(&tmp, &path).map_err(|e| format!("Error guardando {}: {e}", path.display()))
 }
 
-pub fn sandbox_paths_for(
+pub fn sandbox_logs_dir(home: &Path, version: &VersionEntry) -> PathBuf {
+    home.join("sandboxes").join(&version.id).join("logs")
+}
+
+pub fn resolve_sandbox_dirs(
     home: &Path,
     version: &VersionEntry,
     game_id: Option<&str>,
-) -> Result<SandboxPaths, String> {
+) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     let root = home.join("sandboxes").join(&version.id);
     let cache_dir = if let Some(key) = version
         .shared_cache_key
@@ -271,9 +275,21 @@ pub fn sandbox_paths_for(
         root.join("data")
     };
     let logs_dir = root.join("logs");
+    (root, cache_dir, data_dir, logs_dir)
+}
+
+pub fn sandbox_paths_fast(
+    home: &Path,
+    version: &VersionEntry,
+    game_id: Option<&str>,
+) -> Result<SandboxPaths, String> {
+    let (root, cache_dir, data_dir, logs_dir) = resolve_sandbox_dirs(home, version, game_id);
 
     for dir in [&root, &cache_dir, &data_dir, &logs_dir] {
-        fs::create_dir_all(dir).map_err(|e| format!("Error creando directorio {}: {e}", dir.display()))?;
+        if !dir.is_dir() {
+            fs::create_dir_all(dir)
+                .map_err(|e| format!("Error creando directorio {}: {e}", dir.display()))?;
+        }
     }
 
     let (captured_pipelines_count, has_host_pipelines) = pipeline_cache_status(&cache_dir);
@@ -283,11 +299,22 @@ pub fn sandbox_paths_for(
         cache_dir: cache_dir.to_string_lossy().into_owned(),
         data_dir: data_dir.to_string_lossy().into_owned(),
         logs_dir: logs_dir.to_string_lossy().into_owned(),
-        cache_mb: dir_size_bytes(&cache_dir) / (1024 * 1024),
-        data_mb: dir_size_bytes(&data_dir) / (1024 * 1024),
+        cache_mb: 0,
+        data_mb: 0,
         captured_pipelines_count,
         has_host_pipelines,
     })
+}
+
+pub fn sandbox_paths_for(
+    home: &Path,
+    version: &VersionEntry,
+    game_id: Option<&str>,
+) -> Result<SandboxPaths, String> {
+    let mut sb = sandbox_paths_fast(home, version, game_id)?;
+    sb.cache_mb = dir_size_bytes(Path::new(&sb.cache_dir)) / (1024 * 1024);
+    sb.data_mb = dir_size_bytes(Path::new(&sb.data_dir)) / (1024 * 1024);
+    Ok(sb)
 }
 
 fn count_non_empty_lines(path: &Path) -> u64 {
@@ -313,10 +340,14 @@ pub fn dir_size_bytes(path: &Path) -> u64 {
         return 0;
     };
     for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            total = total.saturating_add(dir_size_bytes(&p));
-        } else if let Ok(meta) = entry.metadata() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            total = total.saturating_add(dir_size_bytes(&entry.path()));
+        } else if ft.is_file()
+            && let Ok(meta) = entry.metadata()
+        {
             total = total.saturating_add(meta.len());
         }
     }
@@ -491,5 +522,17 @@ mod tests {
         assert_ne!(sb1.root, sb2.root);
         assert_ne!(sb1.logs_dir, sb2.logs_dir);
         assert_ne!(sb1.data_dir, sb2.data_dir);
+
+        assert_eq!(sandbox_logs_dir(home.path(), &v1), PathBuf::from(&sb1.logs_dir));
+        fs::create_dir_all(Path::new(&sb1.cache_dir).join("pipelines")).unwrap();
+        fs::write(
+            Path::new(&sb1.cache_dir).join("pipelines").join("early-pipelines.txt"),
+            b"p1\np2\n",
+        )
+        .unwrap();
+        let fast = sandbox_paths_fast(home.path(), &v1, None).unwrap();
+        assert_eq!(fast.cache_mb, 0);
+        assert_eq!(fast.captured_pipelines_count, 2);
+        assert!(!fast.has_host_pipelines);
     }
 }

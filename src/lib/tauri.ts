@@ -25,8 +25,8 @@ import type {
 export const api = {
   getBootstrapState: () => invoke<BootstrapState>("get_bootstrap_state"),
   refreshHardware: () => invoke<HardwareInfo>("refresh_hardware"),
-  getSandboxInfo: (versionId: string, gameId: string | null) =>
-    invoke<SandboxPaths>("get_sandbox_info", { versionId, gameId }),
+  getSandboxInfo: (versionId: string, gameId: string | null, forceRefresh?: boolean) =>
+    invoke<SandboxPaths>("get_sandbox_info", { versionId, gameId, forceRefresh }),
   scanGameExes: (gameDir: string) =>
     invoke<ScanGameResult>("scan_game_exes", { gameDir }),
   upsertGame: (game: GameEntry) =>
@@ -101,6 +101,8 @@ export const api = {
     invoke<number>("export_shader_cache", { versionId, destZip }),
   importShaderCache: (versionId: string, srcZip: string) =>
     invoke<number>("import_shader_cache", { versionId, srcZip }),
+  backupVersionSaves: (versionId: string, destZip: string) =>
+    invoke<number>("backup_version_saves", { versionId, destZip }),
 };
 
 export async function pickFolder(title: string): Promise<string | null> {
