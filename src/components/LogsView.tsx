@@ -1,6 +1,9 @@
 import {
   Activity,
+  AlertTriangle,
   Copy,
+  ExternalLink,
+  FileDown,
   FileText,
   Flame,
   GitCompareArrows,
@@ -33,7 +36,7 @@ interface LogsViewProps {
   lastFinishedTaskEpoch?: string | null;
   onSendHashesToWarm: (hashesFilePath: string) => void;
   onNavigateShaders: () => void;
-  onApplyRecommendedPreset: () => Promise<void>;
+  onApplyRecommendedPreset: (presetOverride?: string) => Promise<void>;
 }
 
 function InteractiveFpsChart({ samples }: { samples: FrameSample[] }) {
@@ -328,6 +331,43 @@ export function LogsView({
     }
   };
 
+  const handleOpenCrash = async () => {
+    if (!summary?.crash_log_path || !activeVersion) return;
+    setErrorMsg(null);
+    try {
+      await api.openCrashLog(
+        activeVersion.id,
+        activeGame?.id ?? null,
+        summary.crash_log_path,
+      );
+    } catch (e) {
+      setErrorMsg(formatError(e));
+    }
+  };
+
+  const handleExportBundle = async () => {
+    if (!summary || !selectedPath || !activeVersion) return;
+    const base = summary.file_name.replace(/\.log$/i, "");
+    const dest = await pickSaveFile(
+      "Exportar paquete diagnóstico (.zip)",
+      `diag-${base}.zip`,
+      [{ name: "ZIP", extensions: ["zip"] }],
+    );
+    if (!dest) return;
+    setErrorMsg(null);
+    try {
+      const bytes = await api.exportDiagnosticBundle(
+        activeVersion.id,
+        activeGame?.id ?? null,
+        selectedPath,
+        dest,
+      );
+      setStatusMsg(`Paquete diagnóstico exportado (${formatBytes(bytes)}).`);
+    } catch (e) {
+      setErrorMsg(formatError(e));
+    }
+  };
+
   return (
     <motion.div
       initial={{ opacity: 0 }}
@@ -615,6 +655,33 @@ export function LogsView({
           </div>
         ) : (
           <div className="max-w-3xl space-y-6">
+            {/* Crash / Memory Alert */}
+            {summary.crash_detected && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-3xl border border-rose-500/35 bg-rose-500/12 px-5 py-4 text-xs text-rose-100">
+                <div className="flex items-start gap-3">
+                  <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-rose-400" />
+                  <div>
+                    <p className="font-semibold text-white">
+                      {summary.crash_reason ?? "Cierre inesperado / Crash detectado"}
+                    </p>
+                    <p className="mt-0.5 font-mono text-[11px] text-rose-200/80">
+                      {summary.crash_log_path ?? summary.crash_dump_path ?? "BacktraceBreakpad registrado"}
+                    </p>
+                  </div>
+                </div>
+                {summary.crash_log_path && activeVersion && (
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenCrash()}
+                    className="flex items-center gap-1.5 rounded-xl border border-rose-400/35 bg-rose-500/20 px-3.5 py-2 text-xs font-medium text-white hover:bg-rose-500/35"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    Abrir crash.log
+                  </button>
+                )}
+              </div>
+            )}
+
             {/* Automatic Plain-Spanish Verdict */}
             <div className="rounded-3xl border border-white/[0.08] bg-white/[0.03] p-5">
               <div className="flex items-start gap-3">
@@ -633,6 +700,18 @@ export function LogsView({
                       ))}
                     </ul>
                   )}
+                  {(summary.engine_warnings?.length ?? 0) > 0 && (
+                    <div className="mt-2.5 flex flex-wrap gap-1.5">
+                      {summary.engine_warnings!.map((w) => (
+                        <span
+                          key={w}
+                          className="rounded-lg border border-amber-400/25 bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-200"
+                        >
+                          {w}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                   <p className="mt-2.5 text-xs font-medium text-zinc-200">
                     Siguiente paso: {summary.recommendation}
                   </p>
@@ -643,13 +722,25 @@ export function LogsView({
             {/* Clean Hairline KPIs (No stacked boxes) */}
             <div className="grid grid-cols-2 gap-6 border-t border-white/[0.06] pt-5 sm:grid-cols-4 tabular-nums">
               <div>
-                <p className="text-[11px] text-zinc-500">FPS promedio</p>
+                <p className="text-[11px] text-zinc-500">
+                  {(summary.gameplay_samples_count ?? 0) >= 3
+                    ? "FPS en juego"
+                    : "FPS promedio"}
+                </p>
                 <p className="mt-1 text-2xl font-semibold text-white">
-                  {summary.samples.length > 0 ? summary.avg_fps.toFixed(1) : "—"}
+                  {summary.samples.length > 0
+                    ? ((summary.gameplay_samples_count ?? 0) >= 3 && summary.gameplay_avg_fps
+                        ? summary.gameplay_avg_fps
+                        : summary.avg_fps
+                      ).toFixed(1)
+                    : "—"}
                 </p>
                 <p className="mt-0.5 text-[11px] text-zinc-400">
                   {summary.samples.length > 0
-                    ? `${summary.min_fps.toFixed(1)} – ${summary.max_fps.toFixed(1)}`
+                    ? (summary.gameplay_samples_count ?? 0) >= 3 &&
+                      Math.abs((summary.gameplay_avg_fps ?? summary.avg_fps) - summary.avg_fps) > 1.0
+                      ? `Global ${summary.avg_fps.toFixed(1)} · ${summary.min_fps.toFixed(1)}–${summary.max_fps.toFixed(1)}`
+                      : `${summary.min_fps.toFixed(1)} – ${summary.max_fps.toFixed(1)}`
                     : "Sin frames"}
                 </p>
               </div>
@@ -712,6 +803,36 @@ export function LogsView({
                   <Copy className="h-3.5 w-3.5" />
                   Copiar resumen
                 </button>
+
+                {selectedPath && activeVersion && (
+                  <button
+                    type="button"
+                    onClick={() => void handleExportBundle()}
+                    className="flex items-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.04] px-3.5 py-2 text-xs text-zinc-200 hover:bg-white/[0.09]"
+                  >
+                    <FileDown className="h-3.5 w-3.5" />
+                    Exportar diagnóstico (.zip)
+                  </button>
+                )}
+
+                {summary.suggested_fix === "apply_16gb_safe_preset" && activeVersion && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void onApplyRecommendedPreset("xen-16gb-safe")
+                        .then(() =>
+                          setStatusMsg(
+                            "Preset 'Xen · 16 GB RAM Anticolapso' aplicado a la versión activa.",
+                          ),
+                        )
+                        .catch((e) => setErrorMsg(formatError(e)))
+                    }
+                    className="btn-accent flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    Aplicar preset 16 GB Seguro
+                  </button>
+                )}
 
                 {summary.suggested_fix === "apply_coolfox_preset" && activeVersion && (
                   <button
@@ -797,9 +918,20 @@ export function LogsView({
                           key={`${s.hash}-${idx}`}
                           className="rounded-xl border border-white/[0.06] bg-black/30 p-3"
                         >
-                          <p className="font-mono text-zinc-200">
-                            {s.stage || "shader"} · {s.hash}
-                          </p>
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <p className="font-mono text-zinc-200">
+                              {s.stage || "shader"} · {s.hash}
+                            </p>
+                            <span
+                              className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+                                s.warmable === false
+                                  ? "bg-zinc-700/60 text-zinc-300"
+                                  : "bg-emerald-500/20 text-emerald-200"
+                              }`}
+                            >
+                              {s.warmable === false ? "Wave64 (motor)" : "Precalentable"}
+                            </span>
+                          </div>
                           <p className="mt-0.5 text-zinc-400">{s.error}</p>
                         </div>
                       ))}

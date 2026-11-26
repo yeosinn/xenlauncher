@@ -7,6 +7,7 @@ export interface LiveGameTelemetry {
   droppedPipeline: number | null;
   freeRamMb: number | null;
   vramUsedMb: number | null;
+  memoryPressure: boolean;
 }
 
 export function extractLiveGameTelemetry(lines: string[]): LiveGameTelemetry | null {
@@ -18,6 +19,7 @@ export function extractLiveGameTelemetry(lines: string[]): LiveGameTelemetry | n
   let droppedPipeline: number | null = null;
   let freeRamMb: number | null = null;
   let vramUsedMb: number | null = null;
+  let memoryPressure = false;
 
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i];
@@ -41,6 +43,18 @@ export function extractLiveGameTelemetry(lines: string[]): LiveGameTelemetry | n
       if (m) freeRamMb = Number.parseInt(m[1], 10);
     }
 
+    if (freeRamMb === null && line.includes("physical_free_mib=")) {
+      const m = line.match(/physical_free_mib=(\d+)/);
+      if (m) {
+        freeRamMb = Number.parseInt(m[1], 10);
+        memoryPressure = true;
+      }
+    }
+
+    if (!memoryPressure && line.includes("host memory pressure")) {
+      memoryPressure = true;
+    }
+
     if (vramUsedMb === null && line.includes("the card's own:")) {
       const m = line.match(/the card's own:\s+budget\s+\d+\s+MB,\s+in use\s+(\d+)\s+MB/);
       if (m) vramUsedMb = Number.parseInt(m[1], 10);
@@ -49,7 +63,7 @@ export function extractLiveGameTelemetry(lines: string[]): LiveGameTelemetry | n
     if (fps !== null && freeRamMb !== null && vramUsedMb !== null) break;
   }
 
-  if (fps === null && freeRamMb === null && vramUsedMb === null) return null;
+  if (fps === null && freeRamMb === null && vramUsedMb === null && !memoryPressure) return null;
   return {
     fps,
     frameMs,
@@ -59,5 +73,6 @@ export function extractLiveGameTelemetry(lines: string[]): LiveGameTelemetry | n
     droppedPipeline,
     freeRamMb,
     vramUsedMb,
+    memoryPressure,
   };
 }

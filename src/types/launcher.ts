@@ -208,12 +208,25 @@ export interface UntranslatedShader {
   stage: string;
   hash: string;
   error: string;
+  warmable?: boolean;
 }
 
 export interface RefusedPso {
   shaders: string;
   error: string;
   details: string;
+}
+
+export interface ScriptPresetPreview {
+  script_name: string;
+  env: Record<string, string>;
+}
+
+export interface ShaderCacheStats {
+  shader_cache_files: number;
+  known_shaders_kb: number;
+  captured_pipelines_count: number;
+  has_host_pipelines: boolean;
 }
 
 export interface LogSummary {
@@ -223,6 +236,10 @@ export interface LogSummary {
   avg_fps: number;
   min_fps: number;
   max_fps: number;
+  gameplay_samples_count?: number;
+  gameplay_avg_fps?: number;
+  gameplay_min_fps?: number;
+  gameplay_max_fps?: number;
   avg_frame_ms: number;
   avg_copies_ms: number;
   avg_heap_buffers_ms: number;
@@ -234,6 +251,9 @@ export interface LogSummary {
   peak_shared_mb: number;
   min_free_ram_mb: number;
   min_commit_left_mb: number;
+  peak_ram_load_percent?: number | null;
+  card_buffers_min_kb?: number | null;
+  card_buffers_max_mb?: number | null;
   early_pipelines_total: number | null;
   early_pipelines_started_max: number;
   max_dropped_pipeline: number;
@@ -242,7 +262,13 @@ export interface LogSummary {
   card_cpu_snapshot_mb?: number;
   card_wait_ms?: number;
   suggested_fix?: string | null;
+  crash_detected?: boolean;
+  crash_log_path?: string | null;
+  crash_dump_path?: string | null;
+  crash_reason?: string | null;
+  engine_warnings?: string[];
   untranslated_shaders: UntranslatedShader[];
+  non_warmable_shader_count?: number;
   refused_psos: RefusedPso[];
   driver_errors: string[];
   shader_hashes_to_warm: string[];

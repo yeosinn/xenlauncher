@@ -30,8 +30,8 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, State};
 use versions::{
-    LocalDiscoveryResult, discover_local_candidates, import_version, probe_cli_capabilities,
-    sanitize_id,
+    LocalDiscoveryResult, ScriptPresetPreview, detect_script_preset, discover_local_candidates,
+    import_version, probe_cli_capabilities, relocate_version as relocate_version_entry, sanitize_id,
 };
 
 const SANDBOX_SIZE_TTL_SECS: u64 = 45;
@@ -403,9 +403,10 @@ async fn reprobe_version(
 
     let (caps, sha, has_toml, icon_url) = tokio::task::spawn_blocking(move || {
         let exe = Path::new(&target.release_exe);
+        let root_dir = Path::new(&target.root_dir);
         let caps = probe_cli_capabilities(exe);
         let sha = versions::file_sha256_short(exe).unwrap_or(target.sha256);
-        let has_toml = Path::new(&target.root_dir).join("victory.toml").is_file();
+        let has_toml = root_dir.join("xen.toml").is_file() || root_dir.join("victory.toml").is_file();
         let icon_url = extract_exe_icon_data_url(exe);
         (caps, sha, has_toml, icon_url)
     })
@@ -906,6 +907,173 @@ async fn backup_version_saves(
     .map_err(|e| format!("Error respaldando partidas: {e}"))?
 }
 
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ShaderCacheStats {
+    pub shader_cache_files: u64,
+    pub known_shaders_kb: u64,
+    pub captured_pipelines_count: u64,
+    pub has_host_pipelines: bool,
+}
+
+#[tauri::command]
+async fn relocate_version(
+    state: State<'_, AppState>,
+    version_id: String,
+    path: String,
+) -> Result<LauncherConfig, String> {
+    let home = state.home.clone();
+    let mut cfg = state.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let target = PathBuf::from(path.trim());
+
+    let updated_cfg = tokio::task::spawn_blocking(move || -> Result<LauncherConfig, String> {
+        relocate_version_entry(&mut cfg, &version_id, &target)?;
+        save_config(&home, &cfg)?;
+        Ok(cfg)
+    })
+    .await
+    .map_err(|e| format!("Error reubicando version: {e}"))??;
+
+    let mut guard = state.config.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = updated_cfg.clone();
+    state.invalidate_size_cache();
+    Ok(updated_cfg)
+}
+
+#[tauri::command]
+async fn inspect_version_script_preset(
+    state: State<'_, AppState>,
+    version_id: String,
+) -> Result<Option<ScriptPresetPreview>, String> {
+    let root_dir = {
+        let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.versions
+            .iter()
+            .find(|v| v.id == version_id)
+            .map(|v| v.root_dir.clone())
+            .ok_or_else(|| format!("Version no encontrada: {version_id}"))?
+    };
+    tokio::task::spawn_blocking(move || detect_script_preset(Path::new(&root_dir)))
+        .await
+        .map_err(|e| format!("Error leyendo scripts locales: {e}"))
+}
+
+#[tauri::command]
+async fn get_shader_cache_stats(
+    state: State<'_, AppState>,
+    version_id: String,
+    game_id: Option<String>,
+) -> Result<ShaderCacheStats, String> {
+    let (home, ver) = {
+        let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        let ver = cfg
+            .versions
+            .iter()
+            .find(|v| v.id == version_id)
+            .cloned()
+            .ok_or_else(|| format!("Version no encontrada: {version_id}"))?;
+        (state.home.clone(), ver)
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let sb = sandbox_paths_fast(&home, &ver, game_id.as_deref())?;
+        let cache = Path::new(&sb.cache_dir);
+        let shader_dir = cache.join("shaders");
+        let shader_cache_files = fs::read_dir(&shader_dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .take(100_000)
+                    .filter(|e| e.path().is_file())
+                    .count() as u64
+            })
+            .unwrap_or(0);
+        let known_shaders_kb = fs::metadata(cache.join("known-shaders.bin"))
+            .or_else(|_| fs::metadata(cache.join("pipelines").join("known-shaders.bin")))
+            .map(|m| m.len() / 1024)
+            .unwrap_or(0);
+
+        Ok(ShaderCacheStats {
+            shader_cache_files,
+            known_shaders_kb,
+            captured_pipelines_count: sb.captured_pipelines_count,
+            has_host_pipelines: sb.has_host_pipelines,
+        })
+    })
+    .await
+    .map_err(|e| format!("Error leyendo estadisticas de shaders: {e}"))?
+}
+
+#[tauri::command]
+async fn open_crash_log(
+    state: State<'_, AppState>,
+    version_id: String,
+    game_id: Option<String>,
+    crash_ref: String,
+) -> Result<(), String> {
+    let (home, ver) = {
+        let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        let ver = cfg
+            .versions
+            .iter()
+            .find(|v| v.id == version_id)
+            .cloned()
+            .ok_or_else(|| format!("Version no encontrada: {version_id}"))?;
+        (state.home.clone(), ver)
+    };
+
+    let resolved = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+        let sb = sandbox_paths_fast(&home, &ver, game_id.as_deref())?;
+        packager::resolve_sandbox_crash_file(Path::new(&sb.data_dir), &crash_ref)
+            .ok_or_else(|| format!("No se encontro el informe {crash_ref} en el sandbox de datos."))
+    })
+    .await
+    .map_err(|e| format!("Error buscando crash log: {e}"))??;
+
+    std::process::Command::new("notepad.exe")
+        .arg(&resolved)
+        .spawn()
+        .or_else(|_| std::process::Command::new("explorer.exe").arg(&resolved).spawn())
+        .map_err(|e| format!("No se pudo abrir el informe: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn export_diagnostic_bundle(
+    state: State<'_, AppState>,
+    version_id: String,
+    game_id: Option<String>,
+    log_path: String,
+    dest_zip: String,
+) -> Result<u64, String> {
+    let (home, ver) = {
+        let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        let ver = cfg
+            .versions
+            .iter()
+            .find(|v| v.id == version_id)
+            .cloned()
+            .ok_or_else(|| format!("Version no encontrada: {version_id}"))?;
+        (state.home.clone(), ver)
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let lp = PathBuf::from(log_path.trim());
+        let summary = parse_log_file(&lp)?;
+        let sb = sandbox_paths_fast(&home, &ver, game_id.as_deref()).ok();
+        let hardware = probe_hardware();
+        packager::export_diagnostic_bundle_zip(
+            &ver,
+            sb.as_ref(),
+            &hardware,
+            &lp,
+            &summary,
+            Path::new(&dest_zip),
+        )
+    })
+    .await
+    .map_err(|e| format!("Error exportando paquete diagnostico: {e}"))?
+}
+
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(app, "show", "Mostrar Xen", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "Salir", true, None::<&str>)?;
@@ -1017,6 +1185,11 @@ pub fn run() {
             export_shader_cache,
             import_shader_cache,
             backup_version_saves,
+            relocate_version,
+            inspect_version_script_preset,
+            get_shader_cache_stats,
+            open_crash_log,
+            export_diagnostic_bundle,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Xen");
@@ -1075,5 +1248,24 @@ mod tests {
         assert!(!summary.samples.is_empty());
         assert!(summary.peak_vram_used_mb > 0);
         assert!(!summary.shader_hashes_to_warm.is_empty());
+    }
+
+    #[test]
+    fn analyzes_real_crash_16gb_log_if_present() {
+        let log = Path::new(
+            r"C:\Users\jordi\.gemini\antigravity\brain\4afab8de-3647-46ea-b97d-3531a0003cba\.user_uploaded\media_1795732149119_865e3ba9.log",
+        );
+        if !log.is_file() {
+            return;
+        }
+        let summary = parse_log_file(log).unwrap();
+        assert!(summary.crash_detected);
+        assert!(summary.crash_log_path.is_some());
+        assert_eq!(summary.peak_ram_load_percent, Some(93));
+        assert!(summary.min_free_ram_mb > 0 && summary.min_free_ram_mb < 1500);
+        assert_eq!(summary.non_warmable_shader_count, 4);
+        assert!(summary.shader_hashes_to_warm.is_empty());
+        assert!(summary.gameplay_avg_fps > 0.0 && summary.gameplay_avg_fps < summary.avg_fps);
+        assert!(!summary.engine_warnings.is_empty());
     }
 }

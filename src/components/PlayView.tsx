@@ -767,18 +767,25 @@ export function PlayView({
                     </strong>
                   </span>
                 )}
-                {liveTelemetry.freeRamMb !== null && (
-                  <span className="text-zinc-400">
+                {(liveTelemetry.freeRamMb !== null || liveTelemetry.memoryPressure) && (
+                  <span className="flex items-center gap-1.5 text-zinc-400">
                     RAM libre{" "}
                     <strong
                       className={
-                        liveTelemetry.freeRamMb < 2500
+                        liveTelemetry.memoryPressure || (liveTelemetry.freeRamMb ?? 9999) < 2200
                           ? "text-rose-300"
                           : "text-zinc-200"
                       }
                     >
-                      {(liveTelemetry.freeRamMb / 1024).toFixed(1)} GB
+                      {liveTelemetry.freeRamMb !== null
+                        ? `${(liveTelemetry.freeRamMb / 1024).toFixed(1)} GB`
+                        : "Presión"}
                     </strong>
+                    {(liveTelemetry.memoryPressure || (liveTelemetry.freeRamMb ?? 9999) < 2200) && (
+                      <span className="rounded-md bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-medium text-rose-200">
+                        Riesgo OOM
+                      </span>
+                    )}
                   </span>
                 )}
               </>
@@ -853,7 +860,7 @@ export function PlayView({
                 </div>
                 {repoWarning && (
                   <p className="mt-1.5 text-[11px] text-rose-300">
-                    Esta carpeta está dentro de un repositorio Victory.
+                    Esta carpeta está dentro de un repositorio Xen/Victory.
                   </p>
                 )}
               </div>

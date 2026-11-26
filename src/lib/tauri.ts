@@ -14,6 +14,8 @@ import type {
   ProfileMode,
   SandboxPaths,
   ScanGameResult,
+  ScriptPresetPreview,
+  ShaderCacheStats,
   StartTaskResponse,
   TaskFinishedEvent,
   TaskOutputEvent,
@@ -103,6 +105,26 @@ export const api = {
     invoke<number>("import_shader_cache", { versionId, srcZip }),
   backupVersionSaves: (versionId: string, destZip: string) =>
     invoke<number>("backup_version_saves", { versionId, destZip }),
+  relocateVersion: (versionId: string, path: string) =>
+    invoke<LauncherConfig>("relocate_version", { versionId, path }),
+  inspectVersionScriptPreset: (versionId: string) =>
+    invoke<ScriptPresetPreview | null>("inspect_version_script_preset", { versionId }),
+  getShaderCacheStats: (versionId: string, gameId: string | null) =>
+    invoke<ShaderCacheStats>("get_shader_cache_stats", { versionId, gameId }),
+  openCrashLog: (versionId: string, gameId: string | null, crashRef: string) =>
+    invoke<void>("open_crash_log", { versionId, gameId, crashRef }),
+  exportDiagnosticBundle: (
+    versionId: string,
+    gameId: string | null,
+    logPath: string,
+    destZip: string,
+  ) =>
+    invoke<number>("export_diagnostic_bundle", {
+      versionId,
+      gameId,
+      logPath,
+      destZip,
+    }),
 };
 
 export async function pickFolder(title: string): Promise<string | null> {
@@ -173,14 +195,22 @@ export function buildLogMarkdownSummary(
     `- **Version:** ${versionLabel} · **Juego:** ${gameLabel}`,
   ];
   if (summary.samples.length > 0) {
+    const gameplayNote =
+      (summary.gameplay_samples_count ?? 0) >= 3 && summary.gameplay_avg_fps
+        ? ` | en juego ${summary.gameplay_avg_fps.toFixed(1)} FPS`
+        : "";
     lines.push(
-      `- **FPS:** ${summary.avg_fps.toFixed(1)} avg (min ${summary.min_fps.toFixed(1)} / max ${summary.max_fps.toFixed(1)}, ${summary.avg_frame_ms.toFixed(1)} ms/frame)`,
+      `- **FPS:** ${summary.avg_fps.toFixed(1)} avg${gameplayNote} (min ${summary.min_fps.toFixed(1)} / max ${summary.max_fps.toFixed(1)}, ${summary.avg_frame_ms.toFixed(1)} ms/frame)`,
       `- **Desglose medio:** GPU ${summary.avg_gpu_ms.toFixed(1)} ms | copies ${summary.avg_copies_ms.toFixed(1)} ms | copy-back ${summary.avg_copy_back_ms.toFixed(1)} ms | heap_buf ${summary.avg_heap_buffers_ms.toFixed(1)} ms | heap_tex ${summary.avg_heap_textures_ms.toFixed(1)} ms`,
     );
   }
+  if (summary.crash_detected && summary.crash_reason) {
+    lines.push(`- **Crash:** ${summary.crash_reason}`);
+  }
   if (summary.peak_vram_used_mb > 0 || summary.min_free_ram_mb > 0) {
+    const ramPct = summary.peak_ram_load_percent ? ` (${summary.peak_ram_load_percent}% uso)` : "";
     lines.push(
-      `- **Memoria:** VRAM pico ${summary.peak_vram_used_mb}/${summary.min_vram_budget_mb} MB | Shared pico ${summary.peak_shared_mb} MB | RAM libre min ${summary.min_free_ram_mb} MB | Commit libre min ${summary.min_commit_left_mb} MB`,
+      `- **Memoria:** VRAM pico ${summary.peak_vram_used_mb}/${summary.min_vram_budget_mb} MB | Shared pico ${summary.peak_shared_mb} MB | RAM libre min ${summary.min_free_ram_mb} MB${ramPct} | Commit libre min ${summary.min_commit_left_mb} MB`,
     );
   }
   if (summary.findings.length > 0) {
@@ -198,16 +228,16 @@ export function recommendedPresetForVersion(
   if (version.capabilities.supports_shaders_cmd) {
     const vramMb = hardware?.primary_gpu?.dedicated_vram_mb ?? 0;
     const ramMb = hardware?.total_ram_mb ?? 0;
+    if (ramMb > 0 && ramMb <= 18500) return "xen-16gb-safe";
     return vramMb >= 11000 && ramMb >= 28000 ? "coolfox-64gb" : "coolfox-8gb";
   }
   return hardware?.advisory_preset_id || "rtx3060-8gb-16ram";
 }
 
-export function applyRecommendedPresetToVersion(
+export function applyPresetToVersion(
   version: VersionEntry,
-  hardware: HardwareInfo | null,
+  presetId: string,
 ): Promise<LauncherConfig> {
-  const presetId = recommendedPresetForVersion(version, hardware);
   return api.updateVersionConfig({
     versionId: version.id,
     name: version.name,
@@ -218,6 +248,14 @@ export function applyRecommendedPresetToVersion(
     sharedCacheKey: version.shared_cache_key,
     preserveNativeToml: version.preserve_native_toml,
   });
+}
+
+export function applyRecommendedPresetToVersion(
+  version: VersionEntry,
+  hardware: HardwareInfo | null,
+): Promise<LauncherConfig> {
+  const presetId = recommendedPresetForVersion(version, hardware);
+  return applyPresetToVersion(version, presetId);
 }
 
 const LAUNCH_WINDOW_ORDER: LaunchWindowAction[] = ["stay", "minimize", "close_ui"];

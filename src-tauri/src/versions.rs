@@ -5,7 +5,7 @@ use crate::store::{
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::windows::process::CommandExt;
@@ -14,23 +14,46 @@ use std::process::Command;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Locates `release` and optional `diag` Victory executables inside a folder or directly from an `.exe` path.
+const RUNTIME_EXE_NAMES: &[&str] = &[
+    "xen-runtime.exe",
+    "victory.exe",
+    "victory-3d-rtx-pareto-residency.exe",
+];
+
+fn find_diag_exe(root_dir: &Path, release_exe: &Path) -> Option<PathBuf> {
+    let diag_dirs = [
+        root_dir.join("bin").join("diag"),
+        root_dir.join("target").join("diag"),
+        root_dir.join("target").join("diag-build").join("release"),
+        root_dir.join("diag"),
+    ];
+    for dir in diag_dirs {
+        for exe_name in RUNTIME_EXE_NAMES {
+            let candidate = dir.join(exe_name);
+            if candidate.is_file() && candidate != release_exe {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Locates `release` and optional `diag` Xen / Victory executables inside a folder or directly from an `.exe` path.
 pub fn discover_executables(input: &Path) -> Result<(PathBuf, PathBuf, Option<PathBuf>), String> {
     if input.is_file() {
         let name = input
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| "Nombre de ejecutable invalido".to_owned())?;
-        if !name.eq_ignore_ascii_case("victory.exe") && !name.to_ascii_lowercase().ends_with(".exe") {
+        if !name.to_ascii_lowercase().ends_with(".exe") {
             return Err("El archivo seleccionado no es un ejecutable .exe".to_owned());
         }
         let parent = input.parent().unwrap_or(input);
-        // Check common sibling structure (`bin/release/victory.exe` -> root & `bin/diag/victory.exe`)
         let root_dir = if parent.file_name().is_some_and(|n| n == "release" || n == "diag") {
             parent
                 .parent()
                 .and_then(|p| {
-                    if p.file_name().is_some_and(|n| n == "bin" || n == "target") {
+                    if p.file_name().is_some_and(|n| n == "bin" || n == "target" || n == "diag-build") {
                         p.parent()
                     } else {
                         Some(p)
@@ -40,13 +63,7 @@ pub fn discover_executables(input: &Path) -> Result<(PathBuf, PathBuf, Option<Pa
         } else {
             parent
         };
-        let sibling_diag = [
-            root_dir.join("bin").join("diag").join("victory.exe"),
-            root_dir.join("target").join("diag").join("victory.exe"),
-            root_dir.join("diag").join("victory.exe"),
-        ]
-        .into_iter()
-        .find(|p| p.is_file() && p != input);
+        let sibling_diag = find_diag_exe(root_dir, input);
         return Ok((root_dir.to_path_buf(), input.to_path_buf(), sibling_diag));
     }
 
@@ -54,29 +71,27 @@ pub fn discover_executables(input: &Path) -> Result<(PathBuf, PathBuf, Option<Pa
         return Err(format!("No existe la ruta {}", input.display()));
     }
 
-    // Handle zip wrapper single directory if extracted (`folder/victory-amigo-rtx3060-v3/...`)
     let search_roots = candidate_roots(input);
     for root in &search_roots {
-        let release_candidates = [
-            root.join("bin").join("release").join("victory.exe"),
-            root.join("target").join("release").join("victory.exe"),
-            root.join("release").join("victory.exe"),
-            root.join("victory.exe"),
+        let candidate_dirs = [
+            root.join("bin").join("release"),
+            root.join("target").join("release"),
+            root.join("release"),
+            root.clone(),
         ];
-        if let Some(release) = release_candidates.into_iter().find(|p| p.is_file()) {
-            let diag = [
-                root.join("bin").join("diag").join("victory.exe"),
-                root.join("target").join("diag").join("victory.exe"),
-                root.join("diag").join("victory.exe"),
-            ]
-            .into_iter()
-            .find(|p| p.is_file() && *p != release);
-            return Ok((root.clone(), release, diag));
+        for dir in candidate_dirs {
+            for exe_name in RUNTIME_EXE_NAMES {
+                let candidate = dir.join(exe_name);
+                if candidate.is_file() {
+                    let diag = find_diag_exe(root, &candidate);
+                    return Ok((root.clone(), candidate, diag));
+                }
+            }
         }
     }
 
     Err(format!(
-        "No se encontro `victory.exe` en {} (ni en bin\\release\\ o target\\release\\)",
+        "No se encontro `xen-runtime.exe` ni `victory.exe` en {} (ni en bin\\release\\ o target\\release\\)",
         input.display()
     ))
 }
@@ -246,9 +261,11 @@ pub fn import_version(
         let default_name = source_path
             .file_stem()
             .and_then(|s| s.to_str())
-            .filter(|s| !s.eq_ignore_ascii_case("victory"))
+            .filter(|s| {
+                !s.eq_ignore_ascii_case("victory") && !s.eq_ignore_ascii_case("xen-runtime")
+            })
             .or_else(|| source_path.file_name().and_then(|s| s.to_str()))
-            .unwrap_or("Victory Fork")
+            .unwrap_or("Xen Runtime")
             .to_owned();
         (VersionSourceKind::Reference, source_path.to_path_buf(), default_name)
     };
@@ -272,7 +289,7 @@ pub fn import_version(
     };
 
     let capabilities = probe_cli_capabilities(&release_exe);
-    let has_local_toml = root_dir.join("victory.toml").is_file();
+    let has_local_toml = root_dir.join("xen.toml").is_file() || root_dir.join("victory.toml").is_file();
     let icon_data_url = extract_exe_icon_data_url(&release_exe);
 
     let entry = VersionEntry {
@@ -413,7 +430,13 @@ pub fn discover_local_candidates(cfg: &LauncherConfig) -> LocalDiscoveryResult {
             if p.is_file()
                 && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"))
                 && let Some(fname) = p.file_name().and_then(|s| s.to_str())
-                && fname.to_ascii_lowercase().contains("victory")
+                && {
+                    let low = fname.to_ascii_lowercase();
+                    (low.contains("victory") || low.contains("cool_fox") || low.contains("xen-runtime"))
+                        && !low.contains("setup")
+                        && !low.contains("xenlauncher")
+                        && !low.contains("victory-launcher")
+                }
             {
                 let stem = p
                     .file_stem()
@@ -497,6 +520,110 @@ fn looks_like_game_dir(dir: &Path) -> bool {
     false
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ScriptPresetPreview {
+    pub script_name: String,
+    pub env: BTreeMap<String, String>,
+}
+
+fn is_tunable_script_env_key(key: &str) -> bool {
+    let up = key.trim().to_ascii_uppercase();
+    if !(up.starts_with("XEN_") || up.starts_with("VICTORY_")) {
+        return false;
+    }
+    !matches!(
+        up.as_str(),
+        "XEN_GAME_DIR"
+            | "VICTORY_GAME_DIR"
+            | "XEN_CACHE_DIR"
+            | "VICTORY_CACHE_DIR"
+            | "XEN_DATA_DIR"
+            | "VICTORY_DATA_DIR"
+            | "XEN_CONFIG"
+            | "VICTORY_CONFIG"
+            | "XEN_LOG"
+            | "VICTORY_LOG"
+            | "XEN_PROFILE"
+            | "VICTORY_PROFILE"
+    )
+}
+
+/// Parses flags from `Play-Xen.cmd`, `Play-VIctory.cmd`, or `scripts/play.ps1` inside a runtime folder.
+pub fn detect_script_preset(root_dir: &Path) -> Option<ScriptPresetPreview> {
+    for rel in ["Play-Xen.cmd", "Play-VIctory.cmd", "scripts/play.ps1"] {
+        let p = root_dir.join(rel);
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let mut env = BTreeMap::new();
+        if rel.ends_with(".cmd") {
+            for line in raw.lines() {
+                let t = line.trim();
+                let Some(idx) = t.to_ascii_lowercase().find("set \"") else {
+                    continue;
+                };
+                let rest = &t[idx + 5..];
+                let Some(end_q) = rest.find('"') else {
+                    continue;
+                };
+                if let Some((k, v)) = rest[..end_q].split_once('=')
+                    && is_tunable_script_env_key(k)
+                    && !v.trim().is_empty()
+                {
+                    env.insert(k.trim().to_owned(), v.trim().to_owned());
+                }
+            }
+        } else {
+            // Simple key = 'val' pairs from PowerShell $settings table
+            for token in raw.split([';', '\n', '\r']) {
+                let Some((k_part, v_part)) = token.split_once('=') else {
+                    continue;
+                };
+                let k = k_part.trim().trim_start_matches("$settings.");
+                let v = v_part.trim().trim_matches('\'').trim_matches('"');
+                if is_tunable_script_env_key(k) && !v.is_empty() {
+                    env.insert(k.to_owned(), v.to_owned());
+                }
+            }
+        }
+        if !env.is_empty() {
+            return Some(ScriptPresetPreview {
+                script_name: rel.to_owned(),
+                env,
+            });
+        }
+    }
+    None
+}
+
+/// Updates an existing registered version's paths/hash/capabilities after moving or rebuilding its folder,
+/// preserving its `id`, profile settings, `shared_cache_key`, and sandbox data.
+pub fn relocate_version(
+    cfg: &mut LauncherConfig,
+    version_id: &str,
+    new_path: &Path,
+) -> Result<VersionEntry, String> {
+    let (root_dir, release_exe, diag_exe) = discover_executables(new_path)?;
+    let sha256 = file_sha256_short(&release_exe)?;
+    let capabilities = probe_cli_capabilities(&release_exe);
+    let has_local_toml = root_dir.join("xen.toml").is_file() || root_dir.join("victory.toml").is_file();
+    let icon_data_url = extract_exe_icon_data_url(&release_exe);
+
+    let Some(entry) = cfg.versions.iter_mut().find(|v| v.id == version_id) else {
+        return Err(format!("Version no encontrada: {version_id}"));
+    };
+    entry.root_dir = root_dir.to_string_lossy().into_owned();
+    entry.release_exe = release_exe.to_string_lossy().into_owned();
+    entry.diag_exe = diag_exe.map(|p| p.to_string_lossy().into_owned());
+    entry.sha256 = sha256;
+    entry.capabilities = capabilities;
+    entry.has_local_toml = has_local_toml;
+    if icon_data_url.is_some() {
+        entry.icon_data_url = icon_data_url;
+    }
+    Ok(entry.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -562,5 +689,39 @@ mod tests {
         assert_eq!(caps.supports_shaders_cmd, Some(true));
         assert_eq!(caps.supports_warm_cmd, Some(true));
         assert!(caps.supports_run_execute);
+    }
+
+    #[test]
+    fn discovers_xen_runtime_relocates_without_losing_id_and_parses_cmd_preset() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("xen-runtime");
+        fs::create_dir_all(pkg.join("target").join("release")).unwrap();
+        fs::write(pkg.join("target").join("release").join("xen-runtime.exe"), b"xen-bin").unwrap();
+        fs::write(
+            pkg.join("Play-Xen.cmd"),
+            "@echo off\r\nif not defined XEN_RELAY set \"XEN_RELAY=2\"\r\nif not defined XEN_CACHE_DIR set \"XEN_CACHE_DIR=C:\\ignore\"\r\n",
+        )
+        .unwrap();
+
+        let (root, rel, _) = discover_executables(&pkg).unwrap();
+        assert_eq!(root, pkg);
+        assert!(rel.ends_with("xen-runtime.exe"));
+
+        let script = detect_script_preset(&pkg).unwrap();
+        assert_eq!(script.script_name, "Play-Xen.cmd");
+        assert_eq!(script.env.get("XEN_RELAY").map(String::as_str), Some("2"));
+        assert!(!script.env.contains_key("XEN_CACHE_DIR"));
+
+        let mut cfg = LauncherConfig::default();
+        cfg.versions.push(VersionEntry {
+            id: "keep-me".into(),
+            name: "Mi Fork".into(),
+            shared_cache_key: Some("shared-1".into()),
+            ..Default::default()
+        });
+        let updated = relocate_version(&mut cfg, "keep-me", &pkg).unwrap();
+        assert_eq!(updated.id, "keep-me");
+        assert_eq!(updated.shared_cache_key.as_deref(), Some("shared-1"));
+        assert!(updated.release_exe.ends_with("xen-runtime.exe"));
     }
 }

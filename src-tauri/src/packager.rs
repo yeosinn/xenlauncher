@@ -1,3 +1,5 @@
+use crate::hardware::HardwareInfo;
+use crate::log_parser::LogSummary;
 use crate::presets::effective_tuning_env;
 use crate::store::{SandboxPaths, VersionEntry};
 use std::fs::{self, File};
@@ -48,22 +50,40 @@ pub fn export_portable_zip(
             .map_err(|e| format!("Error escribiendo {rel} en ZIP: {e}"))
     };
 
-    add_file(&mut zip, "bin/release/victory.exe", rel_src)?;
+    let rel_exe_name = rel_src
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| s.to_ascii_lowercase().ends_with(".exe"))
+        .unwrap_or("victory.exe");
+    add_file(&mut zip, &format!("bin/release/{rel_exe_name}"), rel_src)?;
     if include_pdb {
         let pdb = rel_src.with_extension("pdb");
         if pdb.is_file() {
-            add_file(&mut zip, "bin/release/victory.pdb", &pdb)?;
+            let pdb_name = pdb
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("victory.pdb");
+            add_file(&mut zip, &format!("bin/release/{pdb_name}"), &pdb)?;
         }
     }
 
     if let Some(diag_path) = &version.diag_exe {
         let d_src = Path::new(diag_path);
         if d_src.is_file() {
-            add_file(&mut zip, "bin/diag/victory.exe", d_src)?;
+            let diag_exe_name = d_src
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| s.to_ascii_lowercase().ends_with(".exe"))
+                .unwrap_or(rel_exe_name);
+            add_file(&mut zip, &format!("bin/diag/{diag_exe_name}"), d_src)?;
             if include_pdb {
                 let pdb = d_src.with_extension("pdb");
                 if pdb.is_file() {
-                    add_file(&mut zip, "bin/diag/victory.pdb", &pdb)?;
+                    let pdb_name = pdb
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("victory.pdb");
+                    add_file(&mut zip, &format!("bin/diag/{pdb_name}"), &pdb)?;
                 }
             }
         }
@@ -132,9 +152,9 @@ param(
 )
 $ErrorActionPreference = "Stop"
 $Root = $PSScriptRoot
-$Rel = Join-Path $Root "bin\release\victory.exe"
-$DiagBin = Join-Path $Root "bin\diag\victory.exe"
-$Bin = if ($Diag -and (Test-Path $DiagBin)) {{ $DiagBin }} else {{ $Rel }}
+$Rel = @("bin\release\xen-runtime.exe", "bin\release\victory.exe") | ForEach-Object {{ Join-Path $Root $_ }} | Where-Object {{ Test-Path $_ }} | Select-Object -First 1
+$DiagBin = @("bin\diag\xen-runtime.exe", "bin\diag\victory.exe") | ForEach-Object {{ Join-Path $Root $_ }} | Where-Object {{ Test-Path $_ }} | Select-Object -First 1
+$Bin = if ($Diag -and $DiagBin) {{ $DiagBin }} else {{ $Rel }}
 
 $EnvMap = [ordered]@{{
 {env_lines}}}
@@ -269,6 +289,121 @@ pub fn export_saves_zip(
         "La carpeta de partidas (data) aun no tiene archivos guardados",
         dest_zip,
     )
+}
+
+/// Safely resolves a console-relative crash file such as `t:\victory-...crash.log`
+/// inside the sandbox `data` directory (`<data_dir>/<title_id>/temp/<file>`), or in `%LOCALAPPDATA%\victory\data` / `xen-runtime\data`.
+pub fn resolve_sandbox_crash_file(data_dir: &Path, crash_ref: &str) -> Option<PathBuf> {
+    let file_name = Path::new(crash_ref.trim())
+        .file_name()
+        .and_then(|s| s.to_str())?
+        .to_owned();
+    if file_name.is_empty() || file_name.contains("..") {
+        return None;
+    }
+
+    let mut search_roots = vec![data_dir.to_path_buf()];
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        search_roots.push(local.join("xen-runtime").join("data"));
+        search_roots.push(local.join("victory").join("data"));
+    }
+
+    for root in search_roots {
+        let Ok(titles) = fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in titles.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let candidate = p.join("temp").join(&file_name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Bundles log, optional crash report, parsed summary, hardware info and active runtime profile into a clean ZIP.
+pub fn export_diagnostic_bundle_zip(
+    version: &VersionEntry,
+    sandbox: Option<&SandboxPaths>,
+    hardware: &HardwareInfo,
+    log_path: &Path,
+    summary: &LogSummary,
+    dest_zip: &Path,
+) -> Result<u64, String> {
+    if !log_path.is_file() {
+        return Err(format!("No existe el log {}", log_path.display()));
+    }
+    if let Some(parent) = dest_zip.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Error creando carpeta {}: {e}", parent.display()))?;
+    }
+
+    let file = File::create(dest_zip)
+        .map_err(|e| format!("No se pudo crear {}: {e}", dest_zip.display()))?;
+    let mut zip = zip::ZipWriter::new(file);
+    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+    let log_name = log_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("run.log");
+    let log_bytes = fs::read(log_path).map_err(|e| format!("Error leyendo log: {e}"))?;
+    zip.start_file(format!("logs/{log_name}"), opts)
+        .map_err(|e| format!("Error escribiendo log en ZIP: {e}"))?;
+    zip.write_all(&log_bytes)
+        .map_err(|e| format!("Error escribiendo log en ZIP: {e}"))?;
+
+    if let Some(sb) = sandbox
+        && let Some(crash_ref) = summary.crash_log_path.as_deref()
+        && let Some(crash_file) = resolve_sandbox_crash_file(Path::new(&sb.data_dir), crash_ref)
+        && let Ok(crash_bytes) = fs::read(&crash_file)
+    {
+        let cname = crash_file
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("crash.log");
+        zip.start_file(format!("logs/{cname}"), opts)
+            .map_err(|e| format!("Error escribiendo crash.log en ZIP: {e}"))?;
+        zip.write_all(&crash_bytes)
+            .map_err(|e| format!("Error escribiendo crash.log en ZIP: {e}"))?;
+    }
+
+    let summary_json =
+        serde_json::to_string_pretty(summary).map_err(|e| format!("Error serializando summary: {e}"))?;
+    zip.start_file("summary.json", opts)
+        .map_err(|e| format!("Error escribiendo summary.json: {e}"))?;
+    zip.write_all(summary_json.as_bytes())
+        .map_err(|e| format!("Error escribiendo summary.json: {e}"))?;
+
+    let hw_json =
+        serde_json::to_string_pretty(hardware).map_err(|e| format!("Error serializando hardware: {e}"))?;
+    zip.start_file("hardware.json", opts)
+        .map_err(|e| format!("Error escribiendo hardware.json: {e}"))?;
+    zip.write_all(hw_json.as_bytes())
+        .map_err(|e| format!("Error escribiendo hardware.json: {e}"))?;
+
+    let profile_json = serde_json::to_string_pretty(&serde_json::json!({
+        "version_id": version.id,
+        "version_name": version.name,
+        "sha256": version.sha256,
+        "profile_mode": version.profile_mode,
+        "preset_id": version.preset_id,
+        "effective_env": effective_tuning_env(version, false),
+        "capabilities": version.capabilities,
+    }))
+    .map_err(|e| format!("Error serializando perfil: {e}"))?;
+    zip.start_file("runtime-profile.json", opts)
+        .map_err(|e| format!("Error escribiendo runtime-profile.json: {e}"))?;
+    zip.write_all(profile_json.as_bytes())
+        .map_err(|e| format!("Error escribiendo runtime-profile.json: {e}"))?;
+
+    zip.finish()
+        .map_err(|e| format!("Error cerrando ZIP: {e}"))?;
+    Ok(fs::metadata(dest_zip).map_or(0, |m| m.len()))
 }
 
 /// Safely imports a shared shader cache ZIP into a version's sandbox cache directory.

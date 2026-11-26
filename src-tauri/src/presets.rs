@@ -152,6 +152,13 @@ pub fn builtin_presets() -> Vec<HardwarePreset> {
     coolfox_high.insert("VICTORY_CARD_BUFFERS_MIN_MB".into(), "1".into());
     coolfox_high.insert("VICTORY_MAP_THREADS".into(), "2".into());
 
+    let mut xen_16gb_safe = cool_fox_base_env();
+    xen_16gb_safe.insert("VICTORY_CARD_ROOM_FOR_TARGETS_MB".into(), "1200".into());
+    xen_16gb_safe.insert("VICTORY_CARD_BUFFERS_MB".into(), "640".into());
+    xen_16gb_safe.insert("VICTORY_CARD_BUFFERS_MIN_MB".into(), "1".into());
+    xen_16gb_safe.insert("VICTORY_MAP_THREADS".into(), "1".into());
+    xen_16gb_safe.insert("VICTORY_PIPELINE_WORKERS".into(), "2".into());
+
     vec![
         HardwarePreset {
             id: "rtx3060-8gb-16ram".into(),
@@ -188,6 +195,12 @@ pub fn builtin_presets() -> Vec<HardwarePreset> {
             name: "cool_fox · 32/64 GB RAM".into(),
             subtitle: "Flags pareto completos (THIN + RELAY=2 + AMBIENT) con margen amplio (1280 MB)".into(),
             env: coolfox_high,
+        },
+        HardwarePreset {
+            id: "xen-16gb-safe".into(),
+            name: "Xen · 16 GB RAM Anticolapso".into(),
+            subtitle: "Base cool_fox con buffers acotados (640 MB) y 2 workers para evitar cierres OOM".into(),
+            env: xen_16gb_safe,
         },
     ]
 }
@@ -278,7 +291,7 @@ fn validate_paths_outside_repo(
         && is_inside_victory_repo(Path::new(&g.game_dir))
     {
         return Err(format!(
-            "La carpeta del juego ({}) esta dentro de un repositorio Victory (.victory-root), lo cual Victory bloquea por politica de assets.",
+            "La carpeta del juego ({}) esta dentro de un repositorio Xen/Victory (.xen-root / .victory-root), lo cual bloquea el motor por politica de assets.",
             g.game_dir
         ));
     }
@@ -313,6 +326,14 @@ pub fn build_translate_invocation(
     validate_paths_outside_repo(game, sandbox)?;
 
     let mut env = effective_tuning_env(version, false);
+    if version.profile_mode == ProfileMode::Native
+        && Path::new(&version.release_exe)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("xen-runtime"))
+    {
+        env.insert("XEN_PROFILE".into(), "native".into());
+    }
     if !(version.profile_mode == ProfileMode::Native && version.preserve_native_toml && version.has_local_toml) {
         env.insert("VICTORY_CACHE_DIR".into(), sandbox.cache_dir.clone());
         env.insert("VICTORY_DATA_DIR".into(), sandbox.data_dir.clone());
@@ -554,6 +575,14 @@ pub fn build_run_invocation(
     }
 
     let mut env = effective_tuning_env(version, diag_mode);
+    if version.profile_mode == ProfileMode::Native
+        && Path::new(&exe_to_run)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("xen-runtime"))
+    {
+        env.insert("XEN_PROFILE".into(), "native".into());
+    }
     if !(version.profile_mode == ProfileMode::Native && version.preserve_native_toml && version.has_local_toml) {
         env.insert("VICTORY_CACHE_DIR".into(), sandbox.cache_dir.clone());
         env.insert("VICTORY_DATA_DIR".into(), sandbox.data_dir.clone());
@@ -767,5 +796,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(inv_warm.args, vec!["warm", "--used"]);
+        assert!(validate_env_warnings(&preset_env_by_id("xen-16gb-safe")).is_empty());
     }
 }

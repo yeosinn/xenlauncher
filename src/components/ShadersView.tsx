@@ -14,6 +14,7 @@ import type {
   GameEntry,
   HardwareInfo,
   SandboxPaths,
+  ShaderCacheStats,
   VersionEntry,
   WarmMode,
   WarmProgressEvent,
@@ -32,7 +33,7 @@ interface ShadersViewProps {
   warmProgress: WarmProgressEvent | null;
   outputLines: string[];
   suggestedHashesPath: string | null;
-  onStartWarm: (req: WarmRequest) => Promise<void>;
+  onStartWarm: (req: WarmRequest, chainWarmPipelines?: boolean) => Promise<void>;
   onCancelTask: () => Promise<void>;
 }
 
@@ -58,6 +59,26 @@ export function ShadersView({
   const [viewLimit, setViewLimit] = useState<string>("999999");
   const [fastShaderScan, setFastShaderScan] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [cacheStats, setCacheStats] = useState<ShaderCacheStats | null>(null);
+
+  useEffect(() => {
+    if (!version) {
+      setCacheStats(null);
+      return;
+    }
+    let cancelled = false;
+    void api
+      .getShaderCacheStats(version.id, game?.id ?? null)
+      .then((st) => {
+        if (!cancelled) setCacheStats(st);
+      })
+      .catch(() => {
+        if (!cancelled) setCacheStats(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [version?.id, game?.id, sandbox?.cache_mb, warmProgress?.done]);
 
   useEffect(() => {
     if (suggestedHashesPath) {
@@ -82,7 +103,7 @@ export function ShadersView({
     if (file) setHashesFile(file);
   };
 
-  const handleRunWarm = async () => {
+  const handleRunWarm = async (chainPipelines = false) => {
     if (!version) return;
     setErrorMsg(null);
     const parsedJobs = jobs.trim() ? Number.parseInt(jobs.trim(), 10) : null;
@@ -94,19 +115,22 @@ export function ShadersView({
         : null;
 
     try {
-      await onStartWarm({
-        version_id: version.id,
-        game_id: game?.id ?? null,
-        mode,
-        custom_hashes_file: mode === "hashes_file" ? hashesFile : null,
-        precompile,
-        validate,
-        no_gpu: noGpu,
-        host_wave: parsedWave,
-        view_limit: parsedView,
-        jobs: parsedJobs && parsedJobs > 0 ? parsedJobs : null,
-        fast_shader_scan: fastShaderScan,
-      });
+      await onStartWarm(
+        {
+          version_id: version.id,
+          game_id: game?.id ?? null,
+          mode: chainPipelines ? "all" : mode,
+          custom_hashes_file: !chainPipelines && mode === "hashes_file" ? hashesFile : null,
+          precompile,
+          validate,
+          no_gpu: noGpu,
+          host_wave: parsedWave,
+          view_limit: parsedView,
+          jobs: parsedJobs && parsedJobs > 0 ? parsedJobs : null,
+          fast_shader_scan: fastShaderScan,
+        },
+        chainPipelines,
+      );
     } catch (e) {
       setErrorMsg(formatError(e));
     }
@@ -156,16 +180,25 @@ export function ShadersView({
             </p>
           </div>
 
-          {sandbox && (
-            <button
-              type="button"
-              onClick={() => void api.openFolderInExplorer(sandbox.cache_dir)}
-              className="flex items-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.04] px-3.5 py-2 text-xs text-zinc-200 transition hover:bg-white/[0.09]"
-            >
-              <FolderOpen className="h-3.5 w-3.5 text-zinc-400" />
-              Caché ({sandbox.cache_mb} MB)
-            </button>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {cacheStats && (
+              <span className="rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 py-2 text-[11px] text-zinc-300 tabular-nums">
+                {cacheStats.shader_cache_files.toLocaleString()} shaders en caché ·{" "}
+                {cacheStats.captured_pipelines_count.toLocaleString()} pipelines
+                {cacheStats.known_shaders_kb > 0 ? ` · libro ${cacheStats.known_shaders_kb} KB` : ""}
+              </span>
+            )}
+            {sandbox && (
+              <button
+                type="button"
+                onClick={() => void api.openFolderInExplorer(sandbox.cache_dir)}
+                className="flex items-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.04] px-3.5 py-2 text-xs text-zinc-200 transition hover:bg-white/[0.09]"
+              >
+                <FolderOpen className="h-3.5 w-3.5 text-zinc-400" />
+                Caché ({sandbox.cache_mb} MB)
+              </button>
+            )}
+          </div>
         </div>
 
         {!canAnyWarm ? (
@@ -443,15 +476,29 @@ export function ShadersView({
                   Cancelar tarea
                 </button>
               ) : (
-                <button
-                  type="button"
-                  disabled={isBusyOther || (!game && mode === "all")}
-                  onClick={() => void handleRunWarm()}
-                  className="btn-accent flex w-full items-center justify-center gap-2 rounded-2xl py-3 text-xs font-semibold text-white transition disabled:opacity-40"
-                >
-                  <Flame className="h-4 w-4" />
-                  Iniciar precalentamiento
-                </button>
+                <div className="space-y-2">
+                  <button
+                    type="button"
+                    disabled={isBusyOther || (!game && mode === "all")}
+                    onClick={() => void handleRunWarm(false)}
+                    className="btn-accent flex w-full items-center justify-center gap-2 rounded-2xl py-3 text-xs font-semibold text-white transition disabled:opacity-40"
+                  >
+                    <Flame className="h-4 w-4" />
+                    Iniciar precalentamiento
+                  </button>
+
+                  {isCoolFox && caps.supports_warm_cmd && (
+                    <button
+                      type="button"
+                      disabled={isBusyOther || !game}
+                      onClick={() => void handleRunWarm(true)}
+                      className="flex w-full items-center justify-center gap-2 rounded-2xl border border-emerald-400/25 bg-emerald-500/12 py-2.5 text-xs font-medium text-emerald-100 transition hover:bg-emerald-500/20 disabled:opacity-40"
+                    >
+                      <Layers className="h-3.5 w-3.5 text-emerald-300" />
+                      Traducir + Precompilar todo (1 clic)
+                    </button>
+                  )}
+                </div>
               )}
             </aside>
           </div>

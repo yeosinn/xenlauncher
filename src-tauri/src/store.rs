@@ -354,13 +354,13 @@ pub fn dir_size_bytes(path: &Path) -> u64 {
     total
 }
 
-/// Checks whether `path` lies inside any Victory repository (marked by `.victory-root`),
-/// which Victory refuses for `game_dir`, `cache_dir`, and `data_dir` via its asset policy.
+/// Checks whether `path` lies inside any Xen/Victory repository (marked by `.victory-root` or `.xen-root`),
+/// which the runtime refuses for `game_dir`, `cache_dir`, and `data_dir` via its asset policy.
 pub fn is_inside_victory_repo(path: &Path) -> bool {
     let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     resolved
         .ancestors()
-        .any(|ancestor| ancestor.join(".victory-root").exists())
+        .any(|ancestor| ancestor.join(".victory-root").exists() || ancestor.join(".xen-root").exists())
 }
 
 /// Lists candidate game executables in `game_dir` (top level and 1 subdirectory deep),
@@ -499,6 +499,12 @@ mod tests {
         assert!(!is_inside_victory_repo(&sub));
         fs::write(dir.path().join(".victory-root"), b"").unwrap();
         assert!(is_inside_victory_repo(&sub));
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let sub2 = dir2.path().join("nested");
+        fs::create_dir_all(&sub2).unwrap();
+        fs::write(dir2.path().join(".xen-root"), b"").unwrap();
+        assert!(is_inside_victory_repo(&sub2));
     }
 
     #[test]

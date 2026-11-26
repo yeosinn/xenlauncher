@@ -18,7 +18,7 @@ import {
   UploadCloud,
 } from "lucide-react";
 import { AnimatePresence } from "motion/react";
-import { useEffect, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { BottomDock } from "./components/BottomDock";
 import { LogsView } from "./components/LogsView";
 import { PlayView } from "./components/PlayView";
@@ -29,6 +29,7 @@ import { ContextMenu, type ContextMenuItem } from "./components/ui/ContextMenu";
 import { VersionsView } from "./components/VersionsView";
 import {
   api,
+  applyPresetToVersion,
   applyRecommendedPresetToVersion,
   formatError,
   launchWindowActionLabel,
@@ -78,6 +79,7 @@ export default function App() {
   );
   const [toast, setToast] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+  const chainWarmRef = useRef<{ versionId: string; gameId: string | null; jobs: number | null } | null>(null);
 
   const [availableUpdate, setAvailableUpdate] = useState<LauncherUpdateInfo | null>(
     null,
@@ -279,6 +281,36 @@ export default function App() {
       onFinished: (ev) => {
         setActiveTaskKind(null);
         if (ev.log_path) setLastLogPath(ev.log_path);
+        const queuedWarm = ev.kind === "warm" && !ev.cancelled && ev.exit_code === 0 ? chainWarmRef.current : null;
+        if (ev.cancelled || ev.exit_code !== 0) {
+          chainWarmRef.current = null;
+        }
+        if (queuedWarm) {
+          chainWarmRef.current = null;
+          setToast("Shaders traducidos; iniciando paso 2 (warm --used)...");
+          window.setTimeout(() => {
+            void api
+              .startWarmShaders({
+                version_id: queuedWarm.versionId,
+                game_id: queuedWarm.gameId,
+                mode: "warm_pipelines",
+                custom_hashes_file: null,
+                precompile: true,
+                validate: false,
+                no_gpu: false,
+                host_wave: null,
+                view_limit: null,
+                jobs: queuedWarm.jobs,
+                fast_shader_scan: true,
+              })
+              .then((res) => {
+                setActiveTaskKind("warm");
+                setLastLogPath(res.log_path);
+              })
+              .catch((e) => setToast(`Paso 2 omitido: ${formatError(e)}`));
+          }, 150);
+          return;
+        }
         if (ev.cancelled) {
           setToast("Proceso detenido.");
         } else if (ev.kind === "warm") {
@@ -334,14 +366,22 @@ export default function App() {
     if (res.warnings.length > 0) setToast(res.warnings[0]);
   };
 
-  const handleStartWarm = async (req: WarmRequest) => {
+  const handleStartWarm = async (req: WarmRequest, chainWarmPipelines = false) => {
     setOutputLines([]);
     setWarmProgress(null);
     setToast(null);
-    const res = await api.startWarmShaders(req);
-    setActiveTaskKind("warm");
-    setLastLogPath(res.log_path);
-    if (res.warnings.length > 0) setToast(res.warnings[0]);
+    chainWarmRef.current = chainWarmPipelines
+      ? { versionId: req.version_id, gameId: req.game_id, jobs: req.jobs }
+      : null;
+    try {
+      const res = await api.startWarmShaders(req);
+      setActiveTaskKind("warm");
+      setLastLogPath(res.log_path);
+      if (res.warnings.length > 0) setToast(res.warnings[0]);
+    } catch (e) {
+      chainWarmRef.current = null;
+      throw e;
+    }
   };
 
   const handleCancelTask = async () => {
@@ -762,12 +802,14 @@ export default function App() {
                     setActiveTab("shaders");
                   }}
                   onNavigateShaders={() => setActiveTab("shaders")}
-                  onApplyRecommendedPreset={async () => {
+                  onApplyRecommendedPreset={async (presetOverride) => {
                     if (!activeVersion) return;
-                    const updated = await applyRecommendedPresetToVersion(
-                      activeVersion,
-                      boot.hardware,
-                    );
+                    const updated = presetOverride
+                      ? await applyPresetToVersion(activeVersion, presetOverride)
+                      : await applyRecommendedPresetToVersion(
+                          activeVersion,
+                          boot.hardware,
+                        );
                     handleConfigChange(updated);
                     setToast("Preset recomendado aplicado a la versión activa.");
                   }}
