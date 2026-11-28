@@ -1,6 +1,6 @@
 [package]
 name = "xen-launcher"
-version = "0.3.1"
+version = "0.4.0"
 description = "Minimalist multi-version launcher, shader prewarmer and diagnostics studio for Xen"
 authors = ["yeosinn", "Xen Contributors"]
 edition = "2024"
@@ -34,6 +34,10 @@ windows = { version = "0.62", features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Performance",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Shell",

@@ -3,8 +3,13 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
+  ActionOutcome,
+  ActiveTaskStatus,
   BootstrapState,
+  CloseProcessResult,
+  DiskVolumeInfo,
   GameEntry,
+  GameIntegrityReport,
   HardwareInfo,
   LaunchWindowAction,
   LauncherConfig,
@@ -12,14 +17,20 @@ import type {
   LogFileItem,
   LogSummary,
   ProfileMode,
+  ProfileSharePreview,
   SandboxPaths,
+  SaveBackupInfo,
+  SaveRestoreResult,
   ScanGameResult,
   ScriptPresetPreview,
   ShaderCacheStats,
   StartTaskResponse,
+  StorageMigrationResult,
+  SystemHealthReport,
   TaskFinishedEvent,
   TaskOutputEvent,
   VersionEntry,
+  VramSnapshot,
   WarmProgressEvent,
   WarmRequest,
 } from "../types/launcher";
@@ -125,6 +136,35 @@ export const api = {
       logPath,
       destZip,
     }),
+  getSystemHealth: (versionId: string | null) =>
+    invoke<SystemHealthReport>("get_system_health", { versionId }),
+  applyWindowsAction: (versionId: string | null, action: string) =>
+    invoke<ActionOutcome>("apply_windows_action", { versionId, action }),
+  getVramSnapshot: () => invoke<VramSnapshot>("get_vram_snapshot"),
+  closeVramProcess: (pid: number) =>
+    invoke<CloseProcessResult>("close_vram_process", { pid }),
+  getActiveTaskStatus: () => invoke<ActiveTaskStatus>("get_active_task_status"),
+  listDiskVolumes: () => invoke<DiskVolumeInfo[]>("list_disk_volumes"),
+  checkGameDumpIntegrity: (gameDir: string, gameExe: string | null) =>
+    invoke<GameIntegrityReport>("check_game_dump_integrity", { gameDir, gameExe }),
+  migrateSandboxesLocation: (destDir: string) =>
+    invoke<StorageMigrationResult>("migrate_sandboxes_location", { destDir }),
+  listSaveBackups: (versionId: string) =>
+    invoke<SaveBackupInfo[]>("list_save_backups", { versionId }),
+  restoreSaveBackup: (versionId: string, zipPath: string) =>
+    invoke<SaveRestoreResult>("restore_save_backup", { versionId, zipPath }),
+  exportProfileShareCode: (version: VersionEntry) =>
+    invoke<string>("export_profile_share_code", { version }),
+  previewProfileShareCode: (code: string, currentVersion: VersionEntry) =>
+    invoke<ProfileSharePreview>("preview_profile_share_code", {
+      code,
+      currentVersion,
+    }),
+  updateLauncherPreferences: (autoWarmAfterRun: boolean, autoBackupSaves: boolean) =>
+    invoke<LauncherConfig>("update_launcher_preferences", {
+      autoWarmAfterRun,
+      autoBackupSaves,
+    }),
 };
 
 export async function pickFolder(title: string): Promise<string | null> {
@@ -229,7 +269,8 @@ export function recommendedPresetForVersion(
     const vramMb = hardware?.primary_gpu?.dedicated_vram_mb ?? 0;
     const ramMb = hardware?.total_ram_mb ?? 0;
     if (ramMb > 0 && ramMb <= 18500) return "xen-16gb-safe";
-    return vramMb >= 11000 && ramMb >= 28000 ? "coolfox-64gb" : "coolfox-8gb";
+    if (vramMb > 0 && vramMb <= 6400) return "xen-ultralow-4gb";
+    return vramMb >= 11000 && ramMb >= 28000 ? "xen-sharp-1080p" : "xen-balanced-720p";
   }
   return hardware?.advisory_preset_id || "rtx3060-8gb-16ram";
 }

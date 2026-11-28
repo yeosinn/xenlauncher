@@ -59,8 +59,18 @@ impl Drop for SendJobHandle {
 pub struct ActiveTask {
     #[allow(dead_code)]
     pub task_id: String,
+    pub kind: String,
+    pub pid: Option<u32>,
     job: Option<SendJobHandle>,
     cancelled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActiveTaskStatus {
+    pub busy: bool,
+    pub kind: Option<String>,
+    pub pid: Option<u32>,
+    pub hung: bool,
 }
 
 #[derive(Default, Clone)]
@@ -71,6 +81,23 @@ pub struct ProcessManager {
 impl ProcessManager {
     pub fn is_busy(&self) -> bool {
         self.active.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    pub fn active_status(&self) -> ActiveTaskStatus {
+        let (kind, pid) = {
+            let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                Some(t) => (Some(t.kind.clone()), t.pid),
+                None => (None, None),
+            }
+        };
+        let hung = pid.is_some_and(crate::vram_monitor::is_process_window_hung);
+        ActiveTaskStatus {
+            busy: kind.is_some(),
+            kind,
+            pid,
+            hung,
+        }
     }
 
     pub fn cancel_active(&self) -> Result<bool, String> {
@@ -310,11 +337,14 @@ pub async fn run_invocation(
         .spawn()
         .map_err(|e| format!("No se pudo iniciar {}: {e}", inv.exe_path))?;
 
-    let job = child.id().and_then(create_kill_on_close_job);
+    let pid = child.id();
+    let job = pid.and_then(create_kill_on_close_job);
     {
         let mut active = manager.active.lock().unwrap_or_else(|e| e.into_inner());
         *active = Some(ActiveTask {
             task_id: task_id.clone(),
+            kind: kind.clone(),
+            pid,
             job,
             cancelled: false,
         });

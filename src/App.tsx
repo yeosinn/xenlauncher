@@ -24,6 +24,7 @@ import { LogsView } from "./components/LogsView";
 import { PlayView } from "./components/PlayView";
 import { SettingsView } from "./components/SettingsView";
 import { ShadersView } from "./components/ShadersView";
+import { SystemView } from "./components/SystemView";
 import { TopBar } from "./components/TopBar";
 import { ContextMenu, type ContextMenuItem } from "./components/ui/ContextMenu";
 import { VersionsView } from "./components/VersionsView";
@@ -54,8 +55,9 @@ const TAB_KEYS: Record<string, DockTab> = {
   "1": "play",
   "2": "versions",
   "3": "shaders",
-  "4": "settings",
-  "5": "logs",
+  "4": "system",
+  "5": "settings",
+  "6": "logs",
 };
 
 export default function App() {
@@ -80,6 +82,7 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const chainWarmRef = useRef<{ versionId: string; gameId: string | null; jobs: number | null } | null>(null);
+  const preRunSessionRef = useRef<{ versionId: string; gameId: string; captured: number; supportsWarm: boolean; autoWarm: boolean } | null>(null);
 
   const [availableUpdate, setAvailableUpdate] = useState<LauncherUpdateInfo | null>(
     null,
@@ -337,7 +340,43 @@ export default function App() {
             `Ejecución terminada (código ${ev.exit_code}). Puedes ver el análisis en Logs.`,
           );
         }
+        const postRun = ev.kind === "run" ? preRunSessionRef.current : null;
+        preRunSessionRef.current = null;
         void refreshSandbox(activeVersion?.id, activeGame?.id, true);
+        if (postRun && postRun.autoWarm && postRun.supportsWarm && !ev.cancelled) {
+          window.setTimeout(() => {
+            void api
+              .getSandboxInfo(postRun.versionId, postRun.gameId, true)
+              .then((sb) => {
+                const count = sb.captured_pipelines_count ?? 0;
+                const needWarm =
+                  count > 0 && (!sb.has_host_pipelines || count > postRun.captured);
+                if (!needWarm) return null;
+                setToast(
+                  `Precompilando ${count} pipelines capturados de tu última partida...`,
+                );
+                return api
+                  .startWarmShaders({
+                    version_id: postRun.versionId,
+                    game_id: postRun.gameId,
+                    mode: "warm_pipelines",
+                    custom_hashes_file: null,
+                    precompile: true,
+                    validate: false,
+                    no_gpu: false,
+                    host_wave: null,
+                    view_limit: null,
+                    jobs: null,
+                    fast_shader_scan: true,
+                  })
+                  .then((res) => {
+                    setActiveTaskKind("warm");
+                    setLastLogPath(res.log_path);
+                  });
+              })
+              .catch(() => {});
+          }, 300);
+        }
       },
     }).then((list) => {
       if (disposed) {
@@ -369,6 +408,13 @@ export default function App() {
     if (!activeVersion || !activeGame) return;
     setOutputLines([]);
     setToast(null);
+    preRunSessionRef.current = {
+      versionId: activeVersion.id,
+      gameId: activeGame.id,
+      captured: sandbox?.captured_pipelines_count ?? 0,
+      supportsWarm: Boolean(activeVersion.capabilities.supports_warm_cmd),
+      autoWarm: config?.auto_warm_after_run !== false,
+    };
     const res = await api.startRunGame(
       activeVersion.id,
       activeGame.id,
@@ -692,6 +738,7 @@ export default function App() {
           setOpenGeneralSettingsToken((t) => t + 1);
           setActiveTab("settings");
         }}
+        onOpenSystem={() => setActiveTab("system")}
       />
 
       {isDragging && (
@@ -780,6 +827,20 @@ export default function App() {
                   suggestedHashesPath={suggestedHashesPath}
                   onStartWarm={handleStartWarm}
                   onCancelTask={handleCancelTask}
+                />
+              </div>
+            )}
+
+            {visitedTabs.includes("system") && (
+              <div className={activeTab === "system" ? "h-full w-full" : "hidden"}>
+                <SystemView
+                  config={config}
+                  homeDir={boot.home_dir}
+                  activeVersion={activeVersion}
+                  activeGame={activeGame}
+                  activeTaskKind={activeTaskKind}
+                  onConfigChange={handleConfigChange}
+                  onToast={(msg) => setToast(msg)}
                 />
               </div>
             )}

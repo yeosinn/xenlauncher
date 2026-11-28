@@ -1,5 +1,6 @@
 import {
   Activity,
+  Cpu,
   Flame,
   Layers,
   Play,
@@ -24,8 +25,9 @@ const ITEMS: {
   { id: "play", label: "Jugar", shortcut: "Ctrl+1", icon: Play },
   { id: "versions", label: "Versiones", shortcut: "Ctrl+2", icon: Layers },
   { id: "shaders", label: "Shaders", shortcut: "Ctrl+3", icon: Flame },
-  { id: "settings", label: "Ajustes", shortcut: "Ctrl+4", icon: SlidersHorizontal },
-  { id: "logs", label: "Logs", shortcut: "Ctrl+5", icon: Activity },
+  { id: "system", label: "Sistema", shortcut: "Ctrl+4", icon: Cpu },
+  { id: "settings", label: "Ajustes", shortcut: "Ctrl+5", icon: SlidersHorizontal },
+  { id: "logs", label: "Logs", shortcut: "Ctrl+6", icon: Activity },
 ];
 
 export function BottomDock({

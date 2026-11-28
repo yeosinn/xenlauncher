@@ -31,6 +31,8 @@ pub struct CliCapabilities {
     pub supports_translate_paths: Option<bool>,
     pub supports_shaders_cmd: Option<bool>,
     pub supports_warm_cmd: Option<bool>,
+    #[serde(default)]
+    pub supports_gpu_cmd: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -73,6 +75,8 @@ pub struct VersionEntry {
     pub preserve_native_toml: bool,
     pub icon_data_url: Option<String>,
     pub added_at_epoch: u64,
+    #[serde(default)]
+    pub drivers_seen: Vec<String>,
 }
 
 impl Default for VersionEntry {
@@ -95,8 +99,13 @@ impl Default for VersionEntry {
             preserve_native_toml: false,
             icon_data_url: None,
             added_at_epoch: 0,
+            drivers_seen: Vec::new(),
         }
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -120,6 +129,11 @@ pub struct LauncherConfig {
     pub accent_theme: String,
     pub selected_game_id: Option<String>,
     pub selected_version_id: Option<String>,
+    pub sandbox_root_override: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_warm_after_run: bool,
+    #[serde(default = "default_true")]
+    pub auto_backup_saves: bool,
     pub games: Vec<GameEntry>,
     pub versions: Vec<VersionEntry>,
 }
@@ -131,6 +145,9 @@ impl Default for LauncherConfig {
             accent_theme: "indigo".into(),
             selected_game_id: None,
             selected_version_id: None,
+            sandbox_root_override: None,
+            auto_warm_after_run: true,
+            auto_backup_saves: true,
             games: Vec::new(),
             versions: Vec::new(),
         }
@@ -246,6 +263,15 @@ pub fn save_config(home: &Path, cfg: &LauncherConfig) -> Result<(), String> {
         let _ = fs::remove_file(&path);
     }
     fs::rename(&tmp, &path).map_err(|e| format!("Error guardando {}: {e}", path.display()))
+}
+
+pub fn effective_sandbox_home(home: &Path, cfg: &LauncherConfig) -> PathBuf {
+    cfg.sandbox_root_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.to_path_buf())
 }
 
 pub fn sandbox_logs_dir(home: &Path, version: &VersionEntry) -> PathBuf {

@@ -3,14 +3,17 @@ import {
   ArrowUpCircle,
   Check,
   ChevronDown,
+  Copy,
   Download,
   Palette,
   Plus,
   RefreshCw,
+  Share2,
   ShieldCheck,
   Sliders,
   Sparkles,
   Trash2,
+  X,
 } from "lucide-react";
 import { motion } from "motion/react";
 import { useEffect, useState } from "react";
@@ -26,9 +29,11 @@ import type {
   LaunchWindowAction,
   LauncherConfig,
   ProfileMode,
+  ProfileSharePreview,
   VersionEntry,
 } from "../types/launcher";
 import { CustomSelect, type SelectOption } from "./ui/CustomSelect";
+import { ToggleSwitch } from "./ui/ToggleSwitch";
 
 interface SettingsViewProps {
   config: LauncherConfig;
@@ -69,7 +74,7 @@ export function SettingsView({
   const [section, setSection] = useState<"general" | "version">(
     openGeneralToken > 0 ? "general" : "version",
   );
-  const [appVersion, setAppVersion] = useState("0.1.0");
+  const [appVersion, setAppVersion] = useState("0.4.0");
   const [targetId, setTargetId] = useState<string>(activeVersion?.id ?? "");
   const [profileMode, setProfileMode] = useState<ProfileMode>("native");
   const [presetId, setPresetId] = useState<string>("");
@@ -81,6 +86,10 @@ export function SettingsView({
   const [saving, setSaving] = useState(false);
   const [savedBanner, setSavedBanner] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [shareStatus, setShareStatus] = useState<string | null>(null);
+  const [importModalOpen, setImportModalOpen] = useState(false);
+  const [importCodeText, setImportCodeText] = useState("");
+  const [importPreview, setImportPreview] = useState<ProfileSharePreview | null>(null);
 
   const editedVersion =
     config.versions.find((v) => v.id === targetId) ?? activeVersion;
@@ -189,6 +198,87 @@ export function SettingsView({
     setCustomEnv((prev) => ({ ...prev, [k]: v }));
     setNewKey("");
     setNewVal("");
+  };
+
+  const setEnvToggle = (key: string, on: boolean, onVal = "1") => {
+    if (profileMode === "native") setProfileMode("custom");
+    setCustomEnv((prev) => {
+      const next = { ...prev };
+      if (on) {
+        next[key] = onVal;
+      } else {
+        delete next[key];
+      }
+      return next;
+    });
+  };
+
+  const setRenderScale = (scale: string) => {
+    if (profileMode === "native") setProfileMode("custom");
+    setCustomEnv((prev) => {
+      const next = { ...prev };
+      if (scale === "default" || scale === "1.0") {
+        delete next.VICTORY_RENDER_SCALE;
+        delete next.VICTORY_OWN_UPSCALER;
+      } else {
+        next.VICTORY_RENDER_SCALE = scale;
+        next.VICTORY_OWN_UPSCALER = "1";
+      }
+      return next;
+    });
+  };
+
+  const handleCopyShareCode = async () => {
+    if (!editedVersion) return;
+    setErrorMsg(null);
+    try {
+      const mergedEnv =
+        profileMode === "preset"
+          ? { ...(presets.find((p) => p.id === presetId)?.env ?? {}), ...customEnv }
+          : customEnv;
+      const candidate: VersionEntry = {
+        ...editedVersion,
+        profile_mode: profileMode,
+        preset_id: profileMode === "preset" ? presetId || null : null,
+        custom_env: mergedEnv,
+      };
+      const code = await api.exportProfileShareCode(candidate);
+      await navigator.clipboard.writeText(code);
+      setShareStatus("Código XEN1 copiado al portapapeles.");
+    } catch (e) {
+      setErrorMsg(formatError(e));
+    }
+  };
+
+  const handlePreviewCode = async () => {
+    if (!editedVersion) return;
+    setErrorMsg(null);
+    try {
+      const prev = await api.previewProfileShareCode(importCodeText, editedVersion);
+      setImportPreview(prev);
+    } catch (e) {
+      setErrorMsg(formatError(e));
+      setImportPreview(null);
+    }
+  };
+
+  const handleApplyImportedPreview = () => {
+    if (!importPreview) return;
+    setProfileMode(importPreview.mode === "native" ? "custom" : importPreview.mode);
+    setPresetId(importPreview.preset_id ?? presetId);
+    setCustomEnv({ ...importPreview.env });
+    setImportModalOpen(false);
+    setImportPreview(null);
+    setImportCodeText("");
+    setShareStatus(`Perfil ${importPreview.format} cargado. Pulsa «Guardar ajustes» para fijarlo.`);
+  };
+
+  const handleToggleAutoPref = async (nextWarm: boolean, nextBak: boolean) => {
+    try {
+      onConfigChange(await api.updateLauncherPreferences(nextWarm, nextBak));
+    } catch (e) {
+      setErrorMsg(formatError(e));
+    }
   };
 
   const versionOptions: SelectOption[] = config.versions.map((v) => ({
@@ -347,6 +437,37 @@ export function SettingsView({
                     )}
                   </button>
                 ))}
+              </div>
+            </div>
+
+            <div className="space-y-3 border-t border-white/[0.06] pt-5">
+              <div>
+                <h2 className="text-xs font-semibold text-zinc-200">
+                  Automatización segura (100 % local)
+                </h2>
+                <p className="mt-0.5 text-[11px] text-zinc-500">
+                  Opciones locales inspiradas en Xen / Cold sin telemetría ni subidas externas.
+                </p>
+              </div>
+              <div className="grid gap-2.5 sm:grid-cols-2">
+                <ToggleSwitch
+                  label="Auto-precalentar tras cerrar juego"
+                  description="Ejecuta warm --used si la sesión dejó shaders nuevos sin compilar."
+                  checked={config.auto_warm_after_run !== false}
+                  disabled={saving}
+                  onChange={(next) =>
+                    void handleToggleAutoPref(next, config.auto_backup_saves !== false)
+                  }
+                />
+                <ToggleSwitch
+                  label="Copia automática de guardados al jugar"
+                  description="Crea respaldo local verificable (conserva hasta 15 copias) antes de lanzar Xen."
+                  checked={config.auto_backup_saves !== false}
+                  disabled={saving}
+                  onChange={(next) =>
+                    void handleToggleAutoPref(config.auto_warm_after_run !== false, next)
+                  }
+                />
               </div>
             </div>
 
@@ -599,6 +720,154 @@ export function SettingsView({
               </div>
             )}
 
+            {profileMode !== "native" && (
+              <div className="space-y-4 border-t border-white/[0.06] pt-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-xs font-semibold text-zinc-200">
+                      Controles rápidos Xen v0.3 / v0.4
+                    </h2>
+                    <p className="text-[11px] text-zinc-400">
+                      Sobreponen el preset elegido o perfil manual sin tocar archivos del juego.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyShareCode()}
+                      className="flex items-center gap-1.5 rounded-xl border border-white/[0.1] bg-white/[0.05] px-3 py-1.5 text-[11px] text-zinc-200 hover:bg-white/[0.1]"
+                    >
+                      <Copy className="h-3 w-3" />
+                      Copiar perfil XEN1
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setImportPreview(null);
+                        setImportModalOpen(true);
+                      }}
+                      className="flex items-center gap-1.5 rounded-xl border border-white/[0.1] bg-white/[0.05] px-3 py-1.5 text-[11px] text-zinc-200 hover:bg-white/[0.1]"
+                    >
+                      <Share2 className="h-3 w-3" />
+                      Importar XEN1 / VI1
+                    </button>
+                  </div>
+                </div>
+
+                {shareStatus && (
+                  <p className="rounded-xl border border-emerald-400/25 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-200">
+                    {shareStatus}
+                  </p>
+                )}
+
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-zinc-400">
+                      Escala interna 3D (`RENDER_SCALE`)
+                    </label>
+                    <CustomSelect
+                      compact
+                      value={
+                        customEnv.VICTORY_RENDER_SCALE ??
+                        activePresetObj?.env.VICTORY_RENDER_SCALE ??
+                        "1.0"
+                      }
+                      onChange={setRenderScale}
+                      options={[
+                        { value: "1.0", label: "Nativa (1080p · 1.0)" },
+                        { value: "0.75", label: "810p (0.75)" },
+                        { value: "0.6666667", label: "720p (0.67 + Upscaler)" },
+                        { value: "0.5", label: "540p (0.5 · Más FPS)" },
+                        { value: "0.4", label: "432p (0.4 · Ultra Bajo)" },
+                      ]}
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-zinc-400">
+                      Límite tamaño textura (`TEXTURE_MAX`)
+                    </label>
+                    <CustomSelect
+                      compact
+                      value={
+                        customEnv.VICTORY_TEXTURE_MAX ??
+                        activePresetObj?.env.VICTORY_TEXTURE_MAX ??
+                        "0"
+                      }
+                      onChange={(v) => setEnvToggle("VICTORY_TEXTURE_MAX", v !== "0", v)}
+                      options={[
+                        { value: "0", label: "Sin límite" },
+                        { value: "2048", label: "2048 px (Recomendado 8 GB)" },
+                        { value: "1024", label: "1024 px (Menos VRAM)" },
+                        { value: "512", label: "512 px (Ultra Bajo 4 GB)" },
+                      ]}
+                    />
+                  </div>
+                </div>
+
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <ToggleSwitch
+                    checked={
+                      (customEnv.VICTORY_SKIP_PIPELINES ??
+                        activePresetObj?.env.VICTORY_SKIP_PIPELINES ??
+                        "") !== ""
+                    }
+                    onChange={(on) =>
+                      setEnvToggle("VICTORY_SKIP_PIPELINES", on, "@rt-off")
+                    }
+                    label="Saltar 1.034 shaders RT-Off"
+                    description="Desactiva trazado de rayos pesado."
+                  />
+                  <ToggleSwitch
+                    checked={
+                      (customEnv.VICTORY_BORDERLESS ??
+                        activePresetObj?.env.VICTORY_BORDERLESS) === "1"
+                    }
+                    onChange={(on) => setEnvToggle("VICTORY_BORDERLESS", on, "1")}
+                    label="Ventana sin bordes"
+                    description="Necesario para NVIDIA Smooth Motion."
+                  />
+                  <ToggleSwitch
+                    checked={
+                      (customEnv.VICTORY_FPS_MAX ??
+                        activePresetObj?.env.VICTORY_FPS_MAX) === "60"
+                    }
+                    onChange={(on) => setEnvToggle("VICTORY_FPS_MAX", on, "60")}
+                    label="Reloj a 60 FPS"
+                    description="Permite pasar del límite consola 30 FPS."
+                  />
+                  <ToggleSwitch
+                    checked={
+                      (customEnv.VICTORY_FRAMEGEN ??
+                        activePresetObj?.env.VICTORY_FRAMEGEN) === "1"
+                    }
+                    onChange={(on) => setEnvToggle("VICTORY_FRAMEGEN", on, "1")}
+                    label="Frame Gen por Compute"
+                    description="Genera fotogramas sin depender de RTX 40/50."
+                  />
+                  <ToggleSwitch
+                    checked={
+                      (customEnv.VICTORY_PANEL ??
+                        activePresetObj?.env.VICTORY_PANEL) === "1"
+                    }
+                    onChange={(on) => setEnvToggle("VICTORY_PANEL", on, "1")}
+                    label="Panel métricas F3 (solo Diag)"
+                    description="Muestra FPS y estado en pantalla."
+                  />
+                  <ToggleSwitch
+                    checked={
+                      (customEnv.VICTORY_TEXTURE_DEAD ??
+                        activePresetObj?.env.VICTORY_TEXTURE_DEAD) !== "0"
+                    }
+                    onChange={(on) =>
+                      setEnvToggle("VICTORY_TEXTURE_DEAD", true, on ? "1" : "0")
+                    }
+                    label="Culling texturas muertas"
+                    description="Libera texturas cuyo pagefile ya se desasignó."
+                  />
+                </div>
+              </div>
+            )}
+
             {profileMode === "custom" && (
               <div className="space-y-4 border-t border-white/[0.06] pt-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -711,6 +980,87 @@ export function SettingsView({
           </div>
         )}
       </div>
+
+      {importModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-md">
+          <div className="glass-popover w-full max-w-lg rounded-3xl p-6">
+            <div className="mb-4 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Share2 className="h-4 w-4 text-indigo-300" />
+                <h2 className="text-base font-semibold text-white">
+                  Importar perfil (XEN1-... o VI1-...)
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setImportModalOpen(false)}
+                className="rounded-xl p-1.5 text-zinc-400 hover:bg-white/[0.07]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="text-xs text-zinc-400">
+              Pega un código compartido. Se valida la firma SHA-256 y solo se aceptan variables de tuning seguras antes de mostrar los cambios.
+            </p>
+
+            <div className="mt-3 flex gap-2">
+              <input
+                type="text"
+                value={importCodeText}
+                onChange={(e) => setImportCodeText(e.target.value)}
+                placeholder="XEN1-... o VI1-..."
+                className="flex-1 rounded-xl border border-white/[0.09] bg-black/40 px-3.5 py-2 font-mono text-xs text-white outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => void handlePreviewCode()}
+                className="rounded-xl border border-white/[0.12] bg-white/[0.08] px-4 py-2 text-xs font-medium text-white hover:bg-white/[0.14]"
+              >
+                Validar
+              </button>
+            </div>
+
+            {importPreview && (
+              <div className="mt-4 space-y-3">
+                <p className="text-xs font-semibold text-emerald-300">
+                  Código {importPreview.format} válido ({importPreview.diffs.length} cambios respecto a tu perfil actual)
+                </p>
+                <div className="max-h-48 space-y-1 overflow-y-auto rounded-2xl border border-white/[0.06] bg-black/30 p-3 font-mono text-[11px]">
+                  {importPreview.diffs.length === 0 ? (
+                    <span className="text-zinc-400">Sin diferencias respecto al perfil actual.</span>
+                  ) : (
+                    importPreview.diffs.map((d) => (
+                      <div key={d.key} className="flex items-center justify-between gap-2">
+                        <span className="truncate text-zinc-300">{d.key}</span>
+                        <span className="shrink-0 text-zinc-400">
+                          {d.old_value ?? "∅"} →{" "}
+                          <strong className="text-emerald-300">{d.new_value ?? "∅"}</strong>
+                        </span>
+                      </div>
+                    ))
+                  )}
+                </div>
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setImportModalOpen(false)}
+                    className="rounded-xl px-4 py-2 text-xs text-zinc-400 hover:bg-white/[0.06]"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleApplyImportedPreview}
+                    className="btn-accent rounded-xl px-5 py-2 text-xs font-semibold text-white"
+                  >
+                    Aplicar cambios
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </motion.div>
   );
 }

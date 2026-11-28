@@ -2,8 +2,11 @@ use crate::store::{
     CliCapabilities, GameEntry, ProfileMode, SandboxPaths, VersionEntry, is_inside_victory_repo,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
+
+pub const RT_OFF_HASHES_TEXT: &str = include_str!("rt_off_hashes.txt");
 
 #[derive(Debug, Clone, Serialize)]
 pub struct HardwarePreset {
@@ -115,7 +118,10 @@ fn cool_fox_base_env() -> BTreeMap<String, String> {
         ("VICTORY_LEVELS_ON_DEMAND", "1"),
         ("VICTORY_AMBIENT", "0.8"),
         ("VICTORY_AMBIENT_AIR", "1.5"),
+        ("VICTORY_AMBIENT_MOST", "4.0"),
         ("VICTORY_PIPELINE_BOOK", "1"),
+        ("VICTORY_VRAM_RESERVE", "max"),
+        ("VICTORY_TEXTURE_DEAD", "1"),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v.to_owned()))
@@ -161,22 +167,110 @@ pub fn builtin_presets() -> Vec<HardwarePreset> {
     xen_16gb_safe.insert("VICTORY_MAP_THREADS".into(), "1".into());
     xen_16gb_safe.insert("VICTORY_PIPELINE_WORKERS".into(), "3".into());
 
+    let mut xen_balanced_720p = cool_fox_base_env();
+    xen_balanced_720p.insert("VICTORY_RENDER_SCALE".into(), "0.6666667".into());
+    xen_balanced_720p.insert("VICTORY_OWN_UPSCALER".into(), "1".into());
+    xen_balanced_720p.insert("VICTORY_FPS_MAX".into(), "60".into());
+    xen_balanced_720p.insert("VICTORY_TEXTURE_MAX".into(), "2048".into());
+    xen_balanced_720p.insert("VICTORY_CARD_ROOM_FOR_TARGETS_MB".into(), "1800".into());
+    xen_balanced_720p.insert("VICTORY_CARD_BUFFERS_MB".into(), "1024".into());
+    xen_balanced_720p.insert("VICTORY_CARD_BUFFERS_MIN_MB".into(), "1".into());
+    xen_balanced_720p.insert("VICTORY_RIPE_BLOCKS".into(), "4".into());
+    xen_balanced_720p.insert("VICTORY_TEXTURE_STAGE_MB".into(), "384".into());
+
+    let mut xen_fastest_540p = cool_fox_base_env();
+    xen_fastest_540p.insert("VICTORY_RENDER_SCALE".into(), "0.5".into());
+    xen_fastest_540p.insert("VICTORY_OWN_UPSCALER".into(), "1".into());
+    xen_fastest_540p.insert("VICTORY_FPS_MAX".into(), "60".into());
+    xen_fastest_540p.insert("VICTORY_SKIP_PIPELINES".into(), "@rt-off".into());
+    xen_fastest_540p.insert("VICTORY_TEXTURE_MAX".into(), "1024".into());
+    xen_fastest_540p.insert("VICTORY_CARD_ROOM_FOR_TARGETS_MB".into(), "1600".into());
+    xen_fastest_540p.insert("VICTORY_CARD_BUFFERS_MB".into(), "896".into());
+    xen_fastest_540p.insert("VICTORY_CARD_BUFFERS_MIN_MB".into(), "1".into());
+    xen_fastest_540p.insert("VICTORY_RIPE_BLOCKS".into(), "4".into());
+    xen_fastest_540p.insert("VICTORY_TEXTURE_STAGE_MB".into(), "128".into());
+
+    let mut xen_ultralow_4gb = cool_fox_base_env();
+    xen_ultralow_4gb.insert("VICTORY_RENDER_SCALE".into(), "0.4".into());
+    xen_ultralow_4gb.insert("VICTORY_OWN_UPSCALER".into(), "1".into());
+    xen_ultralow_4gb.insert("VICTORY_TEXTURE_MAX".into(), "512".into());
+    xen_ultralow_4gb.insert("VICTORY_SKIP_PIPELINES".into(), "@rt-off".into());
+    xen_ultralow_4gb.insert("VICTORY_CARD_ROOM_FOR_TARGETS_MB".into(), "1200".into());
+    xen_ultralow_4gb.insert("VICTORY_CARD_BUFFERS_MB".into(), "512".into());
+    xen_ultralow_4gb.insert("VICTORY_CARD_BUFFERS_MIN_MB".into(), "1".into());
+    xen_ultralow_4gb.insert("VICTORY_TEXTURE_BUDGET_MB".into(), "2600".into());
+    xen_ultralow_4gb.insert("VICTORY_RIPE_BLOCKS".into(), "2".into());
+    xen_ultralow_4gb.insert("VICTORY_TEXTURE_STAGE_MB".into(), "64".into());
+    xen_ultralow_4gb.insert("VICTORY_MAP_THREADS".into(), "1".into());
+    xen_ultralow_4gb.insert("VICTORY_PIPELINE_WORKERS".into(), "3".into());
+
+    let mut xen_sharp_1080p = cool_fox_base_env();
+    xen_sharp_1080p.insert("VICTORY_FPS_MAX".into(), "60".into());
+    xen_sharp_1080p.insert("VICTORY_CARD_ROOM_FOR_TARGETS_MB".into(), "2400".into());
+    xen_sharp_1080p.insert("VICTORY_CARD_BUFFERS_MB".into(), "1536".into());
+    xen_sharp_1080p.insert("VICTORY_CARD_BUFFERS_MIN_MB".into(), "1".into());
+    xen_sharp_1080p.insert("VICTORY_RIPE_BLOCKS".into(), "4".into());
+    xen_sharp_1080p.insert("VICTORY_TEXTURE_STAGE_MB".into(), "384".into());
+    xen_sharp_1080p.insert("VICTORY_MAP_THREADS".into(), "2".into());
+
     vec![
         HardwarePreset {
+            id: "xen-balanced-720p".into(),
+            name: "Xen · Equilibrado 720p + 60 FPS".into(),
+            subtitle: "Recomendado 8 GB VRAM: escala 720p (FSR/upscaler), VRAM reservada y culling de texturas muertas.".into(),
+            env: xen_balanced_720p,
+        },
+        HardwarePreset {
+            id: "xen-fastest-540p".into(),
+            name: "Xen · Máximos FPS 540p + RT-Off".into(),
+            subtitle: "Salta 1.034 shaders Ray Tracing y reduce escala a 540p para exprimir FPS en GPUs medias.".into(),
+            env: xen_fastest_540p,
+        },
+        HardwarePreset {
+            id: "xen-ultralow-4gb".into(),
+            name: "Xen · Ultra Bajo (4–6 GB VRAM / 16 GB RAM)".into(),
+            subtitle: "432p + texturas max 512 + RT-Off + buffers 512 MB para equipos ajustados.".into(),
+            env: xen_ultralow_4gb,
+        },
+        HardwarePreset {
+            id: "xen-sharp-1080p".into(),
+            name: "Xen · Nítido 1080p (12+ GB VRAM)".into(),
+            subtitle: "Resolución nativa 1080p con buffers ampliados (1536 MB), reserva total VRAM y reloj 60 FPS.".into(),
+            env: xen_sharp_1080p,
+        },
+        HardwarePreset {
+            id: "xen-16gb-safe".into(),
+            name: "Xen · 16 GB RAM Anticolapso".into(),
+            subtitle: "Base cool_fox con buffers acotados (896 MB), VRAM reservada y 3 workers para no saturar RAM.".into(),
+            env: xen_16gb_safe,
+        },
+        HardwarePreset {
+            id: "coolfox-8gb".into(),
+            name: "cool_fox · Texturas 8 GB VRAM".into(),
+            subtitle: "Relay, subida dedicada, reserva VRAM y luz ambiental con buffers acotados (896 MB).".into(),
+            env: coolfox_8gb,
+        },
+        HardwarePreset {
+            id: "coolfox-64gb".into(),
+            name: "cool_fox · 32/64 GB RAM".into(),
+            subtitle: "Flags pareto completos (THIN + RELAY=2 + AMBIENT + VRAM_RESERVE) con margen 1280 MB.".into(),
+            env: coolfox_high,
+        },
+        HardwarePreset {
             id: "rtx3060-8gb-16ram".into(),
-            name: "RTX 8 GB + 16 GB RAM".into(),
+            name: "Classic · RTX 8 GB + 16 GB RAM".into(),
             subtitle: "Margen seguro 1400/896 MB y 3 workers para no saturar SSD/RAM".into(),
             env: rtx3060_16gb,
         },
         HardwarePreset {
             id: "rtx4060-8gb".into(),
-            name: "RTX 8 GB + 32+ GB RAM".into(),
+            name: "Classic · RTX 8 GB + 32+ GB RAM".into(),
             subtitle: "1600 MB targets + 896 MB card buffers y compilacion paralela completa".into(),
             env: rtx4060_32gb,
         },
         HardwarePreset {
             id: "high-vram".into(),
-            name: "GPU 12+ GB VRAM".into(),
+            name: "Classic · GPU 12+ GB VRAM".into(),
             subtitle: "Margen amplio para texturas sin eviction agresiva".into(),
             env: high_vram,
         },
@@ -185,24 +279,6 @@ pub fn builtin_presets() -> Vec<HardwarePreset> {
             name: "AMD Radeon".into(),
             subtitle: "Preset balanceado con Wave nativo".into(),
             env: amd_desktop,
-        },
-        HardwarePreset {
-            id: "coolfox-8gb".into(),
-            name: "cool_fox · Texturas 8 GB VRAM".into(),
-            subtitle: "Activa relay, subida dedicada y luz ambiental con buffers acotados (896 MB)".into(),
-            env: coolfox_8gb,
-        },
-        HardwarePreset {
-            id: "coolfox-64gb".into(),
-            name: "cool_fox · 32/64 GB RAM".into(),
-            subtitle: "Flags pareto completos (THIN + RELAY=2 + AMBIENT) con margen amplio (1280 MB)".into(),
-            env: coolfox_high,
-        },
-        HardwarePreset {
-            id: "xen-16gb-safe".into(),
-            name: "Xen · 16 GB RAM Anticolapso".into(),
-            subtitle: "Base cool_fox con buffers acotados (640 MB) y 2 workers para evitar cierres OOM".into(),
-            env: xen_16gb_safe,
         },
     ]
 }
@@ -640,6 +716,320 @@ pub fn build_run_invocation(
     })
 }
 
+/// Ensures `@rt-off` tokens in `VICTORY_SKIP_PIPELINES` / `XEN_SKIP_PIPELINES` resolve to a valid hashes file.
+pub fn resolve_runtime_skip_pipelines_env(
+    home: &Path,
+    version_root: &str,
+    env: &mut BTreeMap<String, String>,
+) {
+    for key in ["VICTORY_SKIP_PIPELINES", "XEN_SKIP_PIPELINES"] {
+        let Some(val) = env.get(key).map(|s| s.trim().to_owned()) else {
+            continue;
+        };
+        if val == "@rt-off" || val == "@scripts/rt_off_hashes.txt" {
+            let repo_file = Path::new(version_root).join("scripts").join("rt_off_hashes.txt");
+            let chosen = if repo_file.is_file() {
+                repo_file
+            } else {
+                let fallback = home.join("rt_off_hashes.txt");
+                if !fallback.is_file() {
+                    let _ = std::fs::create_dir_all(home);
+                    let _ = std::fs::write(&fallback, RT_OFF_HASHES_TEXT.as_bytes());
+                }
+                fallback
+            };
+            env.insert(key.to_owned(), format!("@{}", chosen.to_string_lossy()));
+        }
+    }
+}
+
+// --- Zero-dependency RFC 4648 URL-safe base64 + XEN1 / VI1 shareable profile codec ---
+const B64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn b64url_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity((data.len() * 4).div_ceil(3));
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+        out.push(B64_URL[b0 >> 2] as char);
+        out.push(B64_URL[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
+        if chunk.len() > 1 {
+            out.push(B64_URL[((b1 & 0x0f) << 2) | (b2 >> 6)] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(B64_URL[b2 & 0x3f] as char);
+        }
+    }
+    out
+}
+
+fn b64url_decode(raw: &str) -> Result<Vec<u8>, String> {
+    let mut vals = [255u8; 256];
+    for (i, &c) in B64_URL.iter().enumerate() {
+        vals[c as usize] = i as u8;
+    }
+    vals[b'+' as usize] = 62;
+    vals[b'/' as usize] = 63;
+
+    let clean = raw.trim().trim_end_matches('=');
+    let mut out = Vec::with_capacity((clean.len() * 3) / 4);
+    let bytes = clean.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rem = bytes.len() - i;
+        if rem == 1 {
+            return Err("Longitud base64url inválida".into());
+        }
+        let v0 = vals[bytes[i] as usize];
+        let v1 = vals[bytes[i + 1] as usize];
+        let v2 = if rem > 2 { vals[bytes[i + 2] as usize] } else { 0 };
+        let v3 = if rem > 3 { vals[bytes[i + 3] as usize] } else { 0 };
+        if v0 == 255 || v1 == 255 || (rem > 2 && v2 == 255) || (rem > 3 && v3 == 255) {
+            return Err("Carácter inválido en código de perfil".into());
+        }
+        out.push((v0 << 2) | (v1 >> 4));
+        if rem > 2 {
+            out.push(((v1 & 0x0f) << 4) | (v2 >> 2));
+        }
+        if rem > 3 {
+            out.push(((v2 & 0x03) << 6) | v3);
+        }
+        i += 4;
+    }
+    Ok(out)
+}
+
+fn share_checksum6(body: &str) -> String {
+    let digest = Sha256::digest(body.as_bytes());
+    format!("{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2])
+}
+
+fn is_safe_share_env_key(k: &str) -> bool {
+    let up = k.trim().to_ascii_uppercase();
+    if !(up.starts_with("VICTORY_") || up.starts_with("XEN_")) {
+        return false;
+    }
+    !matches!(
+        up.as_str(),
+        "VICTORY_GAME_DIR"
+            | "XEN_GAME_DIR"
+            | "VICTORY_CACHE_DIR"
+            | "XEN_CACHE_DIR"
+            | "VICTORY_DATA_DIR"
+            | "XEN_DATA_DIR"
+            | "VICTORY_CONFIG"
+            | "XEN_CONFIG"
+            | "VICTORY_PROFILE"
+            | "XEN_PROFILE"
+    )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct XenSharePayload {
+    v: u8,
+    mode: ProfileMode,
+    preset_id: Option<String>,
+    env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProfileDiffItem {
+    pub key: String,
+    pub old_value: Option<String>,
+    pub new_value: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProfileSharePreview {
+    pub format: String,
+    pub mode: ProfileMode,
+    pub preset_id: Option<String>,
+    pub env: BTreeMap<String, String>,
+    pub diffs: Vec<ProfileDiffItem>,
+    pub warnings: Vec<String>,
+}
+
+pub fn encode_share_code(version: &VersionEntry) -> Result<String, String> {
+    let raw_env = match version.profile_mode {
+        ProfileMode::Native => BTreeMap::new(),
+        _ => version.custom_env.clone(),
+    };
+    let mut sanitized = BTreeMap::new();
+    for (k, v) in raw_env {
+        if !is_safe_share_env_key(&k) {
+            continue;
+        }
+        let val = if k.ends_with("SKIP_PIPELINES") && v.contains("rt_off_hashes.txt") {
+            "@rt-off".to_owned()
+        } else {
+            v.trim().to_owned()
+        };
+        if !val.is_empty() && val.len() <= 128 {
+            sanitized.insert(k.trim().to_owned(), val);
+        }
+    }
+    let payload = XenSharePayload {
+        v: 1,
+        mode: version.profile_mode.clone(),
+        preset_id: version.preset_id.clone(),
+        env: sanitized,
+    };
+    let json = serde_json::to_vec(&payload).map_err(|e| format!("Error codificando perfil: {e}"))?;
+    let body = b64url_encode(&json);
+    let chk = share_checksum6(&body);
+    Ok(format!("XEN1-{body}-{chk}"))
+}
+
+pub fn decode_share_code(
+    code: &str,
+    current_version: &VersionEntry,
+) -> Result<ProfileSharePreview, String> {
+    let trimmed = code.trim();
+    if let Some(rest) = trimmed.strip_prefix("XEN1-") {
+        let Some((body, chk)) = rest.rsplit_once('-') else {
+            return Err("Código XEN1 incompleto (falta checksum).".into());
+        };
+        if share_checksum6(body) != chk.to_ascii_lowercase() {
+            return Err("Código XEN1 dañado: la suma de verificación SHA-256 no coincide.".into());
+        }
+        let bytes = b64url_decode(body)?;
+        if bytes.len() > 8192 {
+            return Err("Código XEN1 demasiado largo.".into());
+        }
+        let payload: XenSharePayload =
+            serde_json::from_slice(&bytes).map_err(|e| format!("JSON XEN1 inválido: {e}"))?;
+        let mut clean_env = BTreeMap::new();
+        for (k, v) in payload.env.into_iter().take(64) {
+            if !is_safe_share_env_key(&k) {
+                continue;
+            }
+            let val = v.trim();
+            if val.is_empty() || val.len() > 256 || val.contains(['\n', '\r']) {
+                continue;
+            }
+            if k.ends_with("SKIP_PIPELINES") && val != "@rt-off" {
+                let hashes_ok = val
+                    .split(',')
+                    .all(|h| h.trim().len() == 16 && h.trim().bytes().all(|b| b.is_ascii_hexdigit()));
+                if !hashes_ok {
+                    continue;
+                }
+            }
+            clean_env.insert(k, val.to_owned());
+        }
+        let current_eff = effective_tuning_env(current_version, false);
+        let diffs = compute_env_diffs(&current_eff, &clean_env);
+        let warnings = validate_env_warnings(&clean_env);
+        return Ok(ProfileSharePreview {
+            format: "XEN1".into(),
+            mode: payload.mode,
+            preset_id: payload.preset_id,
+            env: clean_env,
+            diffs,
+            warnings,
+        });
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("VI1-") {
+        let Some((body, chk)) = rest.rsplit_once('-') else {
+            return Err("Código VI1 incompleto (falta checksum).".into());
+        };
+        if share_checksum6(body) != chk.to_ascii_lowercase() {
+            return Err("Código VI1 dañado: la suma de verificación SHA-256 no coincide.".into());
+        }
+        let bytes = b64url_decode(body)?;
+        let text = String::from_utf8(bytes).map_err(|_| "Código VI1 no es texto válido".to_owned())?;
+        let mut env = cool_fox_base_env();
+        env.insert("VICTORY_CARD_BUFFERS_MIN_MB".into(), "1".into());
+        for pair in text.split(';') {
+            let Some((k, v)) = pair.split_once('=') else {
+                continue;
+            };
+            match k {
+                "s" => {
+                    if v == "1.0" {
+                        env.remove("VICTORY_RENDER_SCALE");
+                        env.remove("VICTORY_OWN_UPSCALER");
+                    } else if matches!(v, "0.75" | "0.6666667" | "0.5" | "0.4") {
+                        env.insert("VICTORY_RENDER_SCALE".into(), v.to_owned());
+                        env.insert("VICTORY_OWN_UPSCALER".into(), "1".into());
+                    }
+                }
+                "t" => {
+                    if matches!(v, "2048" | "1024" | "512") {
+                        env.insert("VICTORY_TEXTURE_MAX".into(), v.to_owned());
+                    }
+                }
+                "b" => {
+                    if matches!(v, "512" | "768" | "1024" | "1536" | "2048") {
+                        env.insert("VICTORY_CARD_BUFFERS_MB".into(), v.to_owned());
+                    }
+                }
+                "r" => {
+                    if matches!(v, "2" | "4") {
+                        env.insert("VICTORY_RIPE_BLOCKS".into(), v.to_owned());
+                    }
+                }
+                "g" => {
+                    if matches!(v, "64" | "128" | "384") {
+                        env.insert("VICTORY_TEXTURE_STAGE_MB".into(), v.to_owned());
+                    }
+                }
+                "f" => {
+                    if v == "60" {
+                        env.insert("VICTORY_FPS_MAX".into(), "60".into());
+                    }
+                }
+                "l" => {
+                    env.insert(
+                        "VICTORY_LEVELS_ON_DEMAND".into(),
+                        if v == "1" { "1" } else { "0" }.into(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        let current_eff = effective_tuning_env(current_version, false);
+        let diffs = compute_env_diffs(&current_eff, &env);
+        let warnings = validate_env_warnings(&env);
+        return Ok(ProfileSharePreview {
+            format: "VI1".into(),
+            mode: ProfileMode::Custom,
+            preset_id: None,
+            env,
+            diffs,
+            warnings,
+        });
+    }
+
+    Err("Formato desconocido: pega un código `XEN1-...` o `VI1-...`.".into())
+}
+
+fn compute_env_diffs(
+    old_map: &BTreeMap<String, String>,
+    new_map: &BTreeMap<String, String>,
+) -> Vec<ProfileDiffItem> {
+    let mut keys = std::collections::BTreeSet::new();
+    keys.extend(old_map.keys().cloned());
+    keys.extend(new_map.keys().cloned());
+    keys.into_iter()
+        .filter_map(|k| {
+            let ov = old_map.get(&k).cloned();
+            let nv = new_map.get(&k).cloned();
+            if ov == nv {
+                None
+            } else {
+                Some(ProfileDiffItem {
+                    key: k,
+                    old_value: ov,
+                    new_value: nv,
+                })
+            }
+        })
+        .collect()
+}
+
 fn split_cli_args(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -859,5 +1249,41 @@ mod tests {
         let warns = validate_env_warnings(&broken_manual);
         assert!(warns.iter().any(|w| w.contains("MIN_KB")));
         assert!(warns.iter().any(|w| w.contains("< 1024")));
+    }
+
+    #[test]
+    fn xen1_and_vi1_share_codes_roundtrip_and_reject_tampering() {
+        let mut ver = VersionEntry {
+            id: "v".into(),
+            name: "Xen".into(),
+            profile_mode: ProfileMode::Custom,
+            custom_env: [
+                ("VICTORY_RENDER_SCALE".into(), "0.6666667".into()),
+                ("VICTORY_GAME_DIR".into(), "C:\\ShouldBeStripped".into()),
+                ("VICTORY_SKIP_PIPELINES".into(), r"H:\GTAVI\xen-runtime\scripts\rt_off_hashes.txt".into()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let code = encode_share_code(&ver).unwrap();
+        assert!(code.starts_with("XEN1-"));
+
+        ver.custom_env.clear();
+        let preview = decode_share_code(&code, &ver).unwrap();
+        assert_eq!(preview.format, "XEN1");
+        assert!(!preview.env.contains_key("VICTORY_GAME_DIR"));
+        assert_eq!(preview.env.get("VICTORY_SKIP_PIPELINES").map(String::as_str), Some("@rt-off"));
+        assert!(!preview.diffs.is_empty());
+
+        let tampered = format!("{code}x");
+        assert!(decode_share_code(&tampered, &ver).is_err());
+
+        // Legacy VI1- decode test
+        let body = b64url_encode(b"s=0.5;t=1024;b=768;r=4;g=128;f=60;m=0;l=1");
+        let vi1 = format!("VI1-{body}-{}", share_checksum6(&body));
+        let vi_prev = decode_share_code(&vi1, &ver).unwrap();
+        assert_eq!(vi_prev.format, "VI1");
+        assert_eq!(vi_prev.env.get("VICTORY_RENDER_SCALE").map(String::as_str), Some("0.5"));
+        assert_eq!(vi_prev.env.get("VICTORY_TEXTURE_MAX").map(String::as_str), Some("1024"));
     }
 }

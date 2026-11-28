@@ -153,6 +153,7 @@ pub fn parse_cli_help(
     };
     let shaders_sub = has_subcommand(root_help, "shaders");
     let warm_sub = has_subcommand(root_help, "warm");
+    let gpu_sub = has_subcommand(root_help, "gpu");
     CliCapabilities {
         version_banner: first_line,
         supports_translate: has(root_help, "translate"),
@@ -170,6 +171,7 @@ pub fn parse_cli_help(
         ),
         supports_shaders_cmd: Some(shaders_sub),
         supports_warm_cmd: Some(warm_sub),
+        supports_gpu_cmd: Some(gpu_sub),
     }
 }
 
@@ -310,9 +312,18 @@ pub fn import_version(
         preserve_native_toml: has_local_toml,
         icon_data_url,
         added_at_epoch: now_epoch_secs(),
+        drivers_seen: Vec::new(),
     };
 
-    let _ = crate::store::sandbox_paths_for(home, &entry, cfg.selected_game_id.as_deref())?;
+    let sb_base = crate::store::effective_sandbox_home(home, cfg);
+    let _ = crate::store::sandbox_paths_for(&sb_base, &entry, cfg.selected_game_id.as_deref())?;
+    let mut exes = vec![entry.release_exe.clone()];
+    if let Some(d) = &entry.diag_exe {
+        exes.push(d.clone());
+    }
+    if crate::windows_opt::find_verified_agility_dll(home, &exes).is_some() {
+        let _ = crate::windows_opt::install_agility_sdk(home, &exes, false);
+    }
     cfg.versions.push(entry.clone());
     if cfg.selected_version_id.is_none() {
         cfg.selected_version_id = Some(entry.id.clone());

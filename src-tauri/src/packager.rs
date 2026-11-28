@@ -56,6 +56,12 @@ pub fn export_portable_zip(
         .filter(|s| s.to_ascii_lowercase().ends_with(".exe"))
         .unwrap_or("victory.exe");
     add_file(&mut zip, &format!("bin/release/{rel_exe_name}"), rel_src)?;
+    if let Some(rel_dir) = rel_src.parent() {
+        let agility = rel_dir.join("D3D12").join("D3D12Core.dll");
+        if agility.is_file() {
+            add_file(&mut zip, "bin/release/D3D12/D3D12Core.dll", &agility)?;
+        }
+    }
     if include_pdb {
         let pdb = rel_src.with_extension("pdb");
         if pdb.is_file() {
@@ -76,6 +82,12 @@ pub fn export_portable_zip(
                 .filter(|s| s.to_ascii_lowercase().ends_with(".exe"))
                 .unwrap_or(rel_exe_name);
             add_file(&mut zip, &format!("bin/diag/{diag_exe_name}"), d_src)?;
+            if let Some(d_dir) = d_src.parent() {
+                let agility = d_dir.join("D3D12").join("D3D12Core.dll");
+                if agility.is_file() {
+                    add_file(&mut zip, "bin/diag/D3D12/D3D12Core.dll", &agility)?;
+                }
+            }
             if include_pdb {
                 let pdb = d_src.with_extension("pdb");
                 if pdb.is_file() {
@@ -87,6 +99,13 @@ pub fn export_portable_zip(
                 }
             }
         }
+    }
+
+    let rt_hashes_candidate = Path::new(&version.root_dir).join("scripts").join("rt_off_hashes.txt");
+    if rt_hashes_candidate.is_file() {
+        add_file(&mut zip, "scripts/rt_off_hashes.txt", &rt_hashes_candidate)?;
+    } else {
+        add_text(&mut zip, "scripts/rt_off_hashes.txt", crate::presets::RT_OFF_HASHES_TEXT)?;
     }
 
     let license_candidate = Path::new(&version.root_dir).join("LICENSE");
@@ -288,23 +307,6 @@ pub fn export_shader_cache_zip(
         "victory-shader-cache",
         version_name,
         "La cache de shaders esta vacia (precalienta antes de exportar)",
-        dest_zip,
-    )
-}
-
-/// Exports a version's sandbox `data` directory (saves/profiles) into a backup ZIP.
-pub fn export_saves_zip(
-    sandbox: &SandboxPaths,
-    version_name: &str,
-    dest_zip: &Path,
-) -> Result<u64, String> {
-    zip_directory_with_manifest(
-        Path::new(&sandbox.data_dir),
-        "data",
-        "xen-saves-manifest.json",
-        "xen-saves-backup",
-        version_name,
-        "La carpeta de partidas (data) aun no tiene archivos guardados",
         dest_zip,
     )
 }
@@ -573,24 +575,6 @@ mod tests {
             fs::read(dst_cache.join("pipelines").join("early-pipelines.txt")).unwrap(),
             b"abcd\n"
         );
-    }
-
-    #[test]
-    fn exports_saves_zip_backup_cleanly() {
-        let dir = tempfile::tempdir().unwrap();
-        let data_dir = dir.path().join("sb").join("data");
-        fs::create_dir_all(data_dir.join("7952987A")).unwrap();
-        fs::write(data_dir.join("7952987A").join("slot0.sav"), b"save-bytes").unwrap();
-        let sb = SandboxPaths {
-            data_dir: data_dir.to_string_lossy().into_owned(),
-            ..Default::default()
-        };
-        let out_zip = dir.path().join("saves-backup.zip");
-        let size = export_saves_zip(&sb, "TestBuild", &out_zip).unwrap();
-        assert!(size > 0);
-        let mut ar = zip::ZipArchive::new(File::open(&out_zip).unwrap()).unwrap();
-        assert!(ar.by_name("data/7952987A/slot0.sav").is_ok());
-        assert!(ar.by_name("xen-saves-manifest.json").is_ok());
     }
 
     #[test]

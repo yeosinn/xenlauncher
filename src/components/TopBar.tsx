@@ -12,6 +12,7 @@ interface TopBarProps {
   availableUpdate: LauncherUpdateInfo | null;
   onRefreshHardware: () => void;
   onOpenUpdates: () => void;
+  onOpenSystem?: () => void;
 }
 
 export function TopBar({
@@ -20,6 +21,7 @@ export function TopBar({
   availableUpdate,
   onRefreshHardware,
   onOpenUpdates,
+  onOpenSystem,
 }: TopBarProps) {
   const [hwOpen, setHwOpen] = useState(false);
   const popRef = useRef<HTMLDivElement>(null);
@@ -149,6 +151,18 @@ export function TopBar({
                       </span>
                     </div>
                   </div>
+                  {onOpenSystem && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setHwOpen(false);
+                        onOpenSystem();
+                      }}
+                      className="w-full rounded-xl border border-white/[0.08] bg-white/[0.05] py-2 text-center text-[11px] font-medium text-zinc-200 hover:bg-white/[0.1]"
+                    >
+                      Abrir Doctor Windows y VRAM →
+                    </button>
+                  )}
                 </div>
               </motion.div>
             )}

@@ -6,9 +6,11 @@ import {
   FolderOpen,
   FolderPlus,
   FolderSync,
+  History,
   Layers,
   Loader2,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -28,6 +30,7 @@ import {
 import type {
   LauncherConfig,
   SandboxPaths,
+  SaveBackupInfo,
   ScriptPresetPreview,
   VersionEntry,
 } from "../types/launcher";
@@ -52,6 +55,9 @@ export function VersionsView({ config, onConfigChange }: VersionsViewProps) {
   const [diagDred, setDiagDred] = useState("faults");
   const [exporting, setExporting] = useState(false);
   const [scriptPreset, setScriptPreset] = useState<ScriptPresetPreview | null>(null);
+  const [saveBackupsOpen, setSaveBackupsOpen] = useState(false);
+  const [saveBackups, setSaveBackups] = useState<SaveBackupInfo[]>([]);
+  const [restoringBackup, setRestoringBackup] = useState(false);
 
   const inspected =
     config.versions.find((v) => v.id === selectedId) ??
@@ -322,6 +328,41 @@ export function VersionsView({ config, onConfigChange }: VersionsViewProps) {
     } catch (e) {
       setErrorMsg(formatError(e));
     }
+  };
+
+  const handleOpenSaveHistory = async (ver: VersionEntry) => {
+    setErrorMsg(null);
+    setSaveBackupsOpen(true);
+    try {
+      setSaveBackups(await api.listSaveBackups(ver.id));
+    } catch (e) {
+      setErrorMsg(formatError(e));
+    }
+  };
+
+  const handleRestoreSaveZip = async (ver: VersionEntry, zipPath: string) => {
+    setRestoringBackup(true);
+    setErrorMsg(null);
+    try {
+      const res = await api.restoreSaveBackup(ver.id, zipPath);
+      setStatusMsg(
+        `Restaurados ${res.files_restored} archivos de partida.${res.safety_backup_path ? " Se guardó respaldo previo automático." : ""}`,
+      );
+      setSaveBackups(await api.listSaveBackups(ver.id));
+      await refreshSandboxNow(ver);
+    } catch (e) {
+      setErrorMsg(formatError(e));
+    } finally {
+      setRestoringBackup(false);
+    }
+  };
+
+  const handleImportExternalSavesZip = async (ver: VersionEntry) => {
+    const src = await pickFile("Importar archivo ZIP de partidas verificadas", [
+      { name: "ZIP", extensions: ["zip"] },
+    ]);
+    if (!src) return;
+    await handleRestoreSaveZip(ver, src);
   };
 
   return (
@@ -664,6 +705,15 @@ export function VersionsView({ config, onConfigChange }: VersionsViewProps) {
                   <Archive className="h-3.5 w-3.5 text-emerald-300" />
                   Respaldar partidas (.zip)
                 </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handleOpenSaveHistory(inspected)}
+                  className="flex items-center gap-2 rounded-xl border border-white/[0.1] bg-white/[0.04] px-4 py-2.5 text-xs font-medium text-zinc-100 transition hover:bg-white/[0.09]"
+                >
+                  <History className="h-3.5 w-3.5 text-zinc-300" />
+                  Historial / Restaurar saves
+                </button>
               </div>
             </div>
 
@@ -764,6 +814,83 @@ export function VersionsView({ config, onConfigChange }: VersionsViewProps) {
               >
                 {exporting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                 Guardar .zip
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Save Backups & Safe Restore Modal */}
+      {saveBackupsOpen && inspected && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-md">
+          <div className="glass-popover w-full max-w-lg rounded-3xl p-6">
+            <div className="mb-4 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <History className="h-4 w-4 text-emerald-300" />
+                <h2 className="text-base font-semibold text-white">
+                  Partidas guardadas · {inspected.name}
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSaveBackupsOpen(false)}
+                className="rounded-xl p-1.5 text-zinc-400 hover:bg-white/[0.07]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="text-xs leading-relaxed text-zinc-400">
+              Xen guarda hasta 15 copias automáticas antes de jugar y verifica SHA-256 más cabeceras seguras al importar o restaurar.
+            </p>
+
+            <div className="mt-4 max-h-60 space-y-2 overflow-y-auto pr-1">
+              {saveBackups.length === 0 ? (
+                <p className="py-6 text-center text-xs text-zinc-500">
+                  Aún no hay copias automáticas para esta versión.
+                </p>
+              ) : (
+                saveBackups.map((bak) => (
+                  <div
+                    key={bak.path}
+                    className="flex items-center justify-between gap-3 rounded-2xl border border-white/[0.07] bg-white/[0.02] px-3.5 py-2.5 text-xs tabular-nums"
+                  >
+                    <div className="min-w-0">
+                      <p className="truncate font-medium text-zinc-100">{bak.file_name}</p>
+                      <p className="text-[11px] text-zinc-400">
+                        {formatBytes(bak.size_bytes)} ·{" "}
+                        {new Date(bak.modified_epoch * 1000).toLocaleString()}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={restoringBackup}
+                      onClick={() => void handleRestoreSaveZip(inspected, bak.path)}
+                      className="flex shrink-0 items-center gap-1 rounded-xl border border-emerald-400/25 bg-emerald-500/15 px-3 py-1.5 text-[11px] font-medium text-emerald-100 hover:bg-emerald-500/25"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      Restaurar
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+
+            <div className="mt-5 flex items-center justify-between gap-3 border-t border-white/[0.06] pt-4">
+              <button
+                type="button"
+                disabled={restoringBackup}
+                onClick={() => void handleImportExternalSavesZip(inspected)}
+                className="flex items-center gap-1.5 rounded-xl border border-white/[0.12] bg-white/[0.06] px-4 py-2 text-xs font-medium text-white hover:bg-white/[0.12]"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Importar ZIP externo...
+              </button>
+              <button
+                type="button"
+                onClick={() => setSaveBackupsOpen(false)}
+                className="rounded-xl px-4 py-2 text-xs text-zinc-400 hover:bg-white/[0.06]"
+              >
+                Cerrar
               </button>
             </div>
           </div>

@@ -105,6 +105,7 @@ fn query_ram_mb() -> (u64, u64) {
 }
 
 fn query_dxgi_gpus() -> Vec<GpuInfo> {
+    use std::collections::BTreeSet;
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
         DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3,
@@ -112,10 +113,11 @@ fn query_dxgi_gpus() -> Vec<GpuInfo> {
     };
     use windows_core::Interface;
 
-    let mut out = Vec::new();
-    // SAFETY: creating DXGI factory and enumerating hardware adapters.
+    let mut out: Vec<(bool, GpuInfo)> = Vec::new();
+    let mut seen_luids = BTreeSet::new();
+    // SAFETY: creating DXGI factory and enumerating hardware adapters deduped by LUID.
     let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
-        return out;
+        return Vec::new();
     };
 
     let mut idx = 0u32;
@@ -124,7 +126,13 @@ fn query_dxgi_gpus() -> Vec<GpuInfo> {
         let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
             continue;
         };
-        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 || desc.VendorId == 0x1414 {
+            continue;
+        }
+        if !matches!(desc.VendorId, 0x10DE | 0x1002 | 0x8086) {
+            continue;
+        }
+        if !seen_luids.insert((desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart)) {
             continue;
         }
         let name_end = desc
@@ -134,6 +142,12 @@ fn query_dxgi_gpus() -> Vec<GpuInfo> {
             .unwrap_or(desc.Description.len());
         let name = String::from_utf16_lossy(&desc.Description[..name_end]).trim().to_owned();
         let (vendor_name, wave_hint) = vendor_label(desc.VendorId);
+        let dedicated_vram_mb = desc.DedicatedVideoMemory as u64 / (1024 * 1024);
+        let low = name.to_ascii_lowercase();
+        let is_integrated = desc.VendorId == 0x8086
+            || dedicated_vram_mb < 1024
+            || (desc.VendorId == 0x1002
+                && (low.contains("radeon(tm) graphics") || low.contains("vega")));
 
         let (mut budget_mb, mut used_mb) = (0u64, 0u64);
         if let Ok(a3) = adapter.cast::<IDXGIAdapter3>() {
@@ -144,17 +158,22 @@ fn query_dxgi_gpus() -> Vec<GpuInfo> {
             }
         }
 
-        out.push(GpuInfo {
-            name,
-            vendor_id: desc.VendorId,
-            vendor_name: vendor_name.to_owned(),
-            wave_hint: wave_hint.to_owned(),
-            dedicated_vram_mb: desc.DedicatedVideoMemory as u64 / (1024 * 1024),
-            budget_vram_mb: budget_mb,
-            used_vram_mb: used_mb,
-        });
+        out.push((
+            is_integrated,
+            GpuInfo {
+                name,
+                vendor_id: desc.VendorId,
+                vendor_name: vendor_name.to_owned(),
+                wave_hint: wave_hint.to_owned(),
+                dedicated_vram_mb,
+                budget_vram_mb: budget_mb,
+                used_vram_mb: used_mb,
+            },
+        ));
     }
-    out
+    // Prefer discrete GPUs before integrated graphics so primary_gpu picks e.g. RTX over Ryzen iGPU.
+    out.sort_by_key(|(is_igpu, info)| (*is_igpu, std::cmp::Reverse(info.dedicated_vram_mb)));
+    out.into_iter().map(|(_, g)| g).collect()
 }
 
 #[cfg(test)]

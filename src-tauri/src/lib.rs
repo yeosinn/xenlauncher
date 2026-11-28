@@ -4,28 +4,39 @@ mod log_parser;
 mod packager;
 mod presets;
 mod process;
+mod saves;
+mod storage;
 mod store;
 mod versions;
+mod vram_monitor;
+mod windows_opt;
+
+pub use windows_opt::handle_elevated_cli_if_present as handle_elevated_cli;
 
 use hardware::{HardwareInfo, probe_hardware};
 use icons::{extract_exe_icon_data_url, read_cover_data_url, save_game_cover, style_native_window};
 use log_parser::{LogSummary, parse_log_file};
 use presets::{
-    HardwarePreset, WarmRequest, build_run_invocation, build_translate_invocation, builtin_presets,
-    effective_tuning_env, validate_env_warnings,
+    HardwarePreset, ProfileSharePreview, WarmRequest, build_run_invocation,
+    build_translate_invocation, builtin_presets, decode_share_code, effective_tuning_env,
+    encode_share_code, resolve_runtime_skip_pipelines_env, validate_env_warnings,
 };
-use process::{ProcessManager, run_invocation};
+use process::{ActiveTaskStatus, ProcessManager, run_invocation};
+use saves::{SaveBackupInfo, SaveRestoreResult};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use storage::{DiskVolumeInfo, GameIntegrityReport, StorageMigrationResult};
 use store::{
     GameEntry, LaunchWindowAction, LauncherConfig, ProfileMode, SandboxPaths, VersionEntry,
-    VersionSourceKind, detect_game_exes, dir_size_bytes, is_inside_victory_repo,
-    launcher_home_dir, load_config, now_epoch_secs, sandbox_logs_dir, sandbox_paths_fast,
-    save_config,
+    VersionSourceKind, detect_game_exes, dir_size_bytes, effective_sandbox_home,
+    is_inside_victory_repo, launcher_home_dir, load_config, now_epoch_secs, sandbox_logs_dir,
+    sandbox_paths_fast, save_config,
 };
+use vram_monitor::{CloseProcessResult, VramSnapshot};
+use windows_opt::{ActionOutcome, SystemHealthReport};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, State};
@@ -127,18 +138,19 @@ async fn get_sandbox_info(
     game_id: Option<String>,
     force_refresh: Option<bool>,
 ) -> Result<SandboxPaths, String> {
-    let home = state.home.clone();
-    let version = {
+    let (sb_base, version) = {
         let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
-        cfg.versions
+        let ver = cfg
+            .versions
             .iter()
             .find(|v| v.id == version_id)
             .cloned()
-            .ok_or_else(|| format!("Version no encontrada: {version_id}"))?
+            .ok_or_else(|| format!("Version no encontrada: {version_id}"))?;
+        (effective_sandbox_home(&state.home, &cfg), ver)
     };
 
     let mut sb = tokio::task::spawn_blocking(move || {
-        sandbox_paths_fast(&home, &version, game_id.as_deref())
+        sandbox_paths_fast(&sb_base, &version, game_id.as_deref())
     })
     .await
     .map_err(|e| format!("Error resolviendo sandbox: {e}"))??;
@@ -363,7 +375,10 @@ async fn remove_version(
         (removed, cfg.clone())
     };
 
-    let home = state.home.clone();
+    let (sb_base, home) = {
+        let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        (effective_sandbox_home(&state.home, &cfg), state.home.clone())
+    };
     let to_save = snapshot.clone();
     tokio::task::spawn_blocking(move || -> Result<(), String> {
         if matches!(removed.source_kind, VersionSourceKind::ImportedZip) {
@@ -373,7 +388,7 @@ async fn remove_version(
             }
         }
         if delete_sandbox {
-            let sb_dir = home.join("sandboxes").join(&removed.id);
+            let sb_dir = sb_base.join("sandboxes").join(&removed.id);
             if sb_dir.is_dir() {
                 let _ = fs::remove_dir_all(sb_dir);
             }
@@ -484,7 +499,7 @@ async fn start_warm_shaders(
         return Err("Ya hay un proceso de Victory ejecutandose".into());
     }
 
-    let (home, version, game, gid) = {
+    let (home, sb_base, version, game, gid) = {
         let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
         let version = cfg
             .versions
@@ -496,17 +511,34 @@ async fn start_warm_shaders(
         let game = gid
             .as_deref()
             .and_then(|id| cfg.games.iter().find(|g| g.id == id).cloned());
-        (state.home.clone(), version, game, gid)
+        (
+            state.home.clone(),
+            effective_sandbox_home(&state.home, &cfg),
+            version,
+            game,
+            gid,
+        )
     };
     let ver_sb = version.clone();
     let sandbox = tokio::task::spawn_blocking(move || {
-        sandbox_paths_fast(&home, &ver_sb, gid.as_deref())
+        sandbox_paths_fast(&sb_base, &ver_sb, gid.as_deref())
     })
     .await
     .map_err(|e| format!("Error preparando sandbox: {e}"))??;
     state.invalidate_size_cache();
 
-    let inv = build_translate_invocation(&version, game.as_ref(), &sandbox, &req)?;
+    let mut inv = build_translate_invocation(&version, game.as_ref(), &sandbox, &req)?;
+    resolve_runtime_skip_pipelines_env(&home, &version.root_dir, &mut inv.env);
+    let inv_exe_for_agility = inv.exe_path.clone();
+    let home_for_agility = home.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        if windows_opt::find_verified_agility_dll(&home_for_agility, &[inv_exe_for_agility.clone()])
+            .is_some()
+        {
+            let _ = windows_opt::install_agility_sdk(&home_for_agility, &[inv_exe_for_agility], false);
+        }
+    })
+    .await;
     let ts = now_epoch_secs();
     let task_id = format!("warm-{ts}");
     let log_path = PathBuf::from(&sandbox.logs_dir).join(format!("warm-{ts}.log"));
@@ -551,8 +583,9 @@ async fn start_run_game(
         return Err("Ya hay un proceso de Victory ejecutandose".into());
     }
 
-    let (version, game, sandbox, window_action) = {
+    let (home, sb_base, version, game, sandbox, window_action, auto_backup) = {
         let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        let sb_base = effective_sandbox_home(&state.home, &cfg);
         let version = cfg
             .versions
             .iter()
@@ -565,12 +598,65 @@ async fn start_run_game(
             .find(|g| g.id == game_id)
             .cloned()
             .ok_or_else(|| "Debes seleccionar un juego configurado".to_owned())?;
-        let sandbox = sandbox_paths_fast(&state.home, &version, Some(&game.id))?;
-        (version, game, sandbox, cfg.on_game_launch.clone())
+        let sandbox = sandbox_paths_fast(&sb_base, &version, Some(&game.id))?;
+        (
+            state.home.clone(),
+            sb_base,
+            version,
+            game,
+            sandbox,
+            cfg.on_game_launch.clone(),
+            cfg.auto_backup_saves,
+        )
     };
+    let _ = sb_base;
     state.invalidate_size_cache();
 
-    let inv = build_run_invocation(&version, &game, &sandbox, diag_mode)?;
+    let mut inv = build_run_invocation(&version, &game, &sandbox, diag_mode)?;
+    resolve_runtime_skip_pipelines_env(&home, &version.root_dir, &mut inv.env);
+
+    // Pre-launch safety: auto-copy Agility SDK if cached locally + auto-backup saves + check driver changes.
+    let home_bg = home.clone();
+    let sb_bg = sandbox.clone();
+    let ver_id_bg = version.id.clone();
+    let ver_name_bg = version.name.clone();
+    let exe_bg = inv.exe_path.clone();
+    let drv_opt = tokio::task::spawn_blocking(move || {
+        if windows_opt::find_verified_agility_dll(&home_bg, &[exe_bg.clone()]).is_some() {
+            let _ = windows_opt::install_agility_sdk(&home_bg, &[exe_bg], false);
+        }
+        if auto_backup {
+            let _ = saves::auto_backup_before_launch(&home_bg, &ver_id_bg, &sb_bg, &ver_name_bg);
+        }
+        let health = windows_opt::get_system_health(&home_bg, &[], false);
+        health.nvidia_driver_version.or_else(|| {
+            health
+                .adapters
+                .first()
+                .map(|a| format!("{}:{}", a.vendor_name, a.name))
+        })
+    })
+    .await
+    .ok()
+    .flatten();
+
+    if let Some(drv) = drv_opt {
+        let snapshot_opt = {
+            let mut cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(v) = cfg.versions.iter_mut().find(|v| v.id == version_id)
+                && !v.drivers_seen.iter().any(|d| d == &drv)
+            {
+                v.drivers_seen.push(drv);
+                Some(cfg.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(to_save) = snapshot_opt {
+            let home_save = home.clone();
+            let _ = tokio::task::spawn_blocking(move || save_config(&home_save, &to_save)).await;
+        }
+    }
     let ts = now_epoch_secs();
     let task_id = format!("run-{ts}");
     let prefix = if diag_mode { "run-diag" } else { "run" };
@@ -657,12 +743,10 @@ async fn list_version_logs(
     state: State<'_, AppState>,
     version_id: Option<String>,
 ) -> Result<Vec<LogFileItem>, String> {
-    let home = state.home.clone();
-    let cfg = state
-        .config
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let (sb_base, cfg) = {
+        let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        (effective_sandbox_home(&state.home, &cfg), cfg)
+    };
 
     tokio::task::spawn_blocking(move || {
         let mut items = Vec::new();
@@ -671,12 +755,12 @@ async fn list_version_logs(
         if let Some(vid) = version_id.as_deref()
             && let Some(ver) = cfg.versions.iter().find(|v| v.id == vid)
         {
-            collect_logs_in_dir(&sandbox_logs_dir(&home, ver), &mut items, &mut seen);
+            collect_logs_in_dir(&sandbox_logs_dir(&sb_base, ver), &mut items, &mut seen);
             collect_logs_in_dir(&Path::new(&ver.root_dir).join("logs"), &mut items, &mut seen);
             collect_logs_in_dir(Path::new(&ver.root_dir), &mut items, &mut seen);
         } else {
             for ver in &cfg.versions {
-                collect_logs_in_dir(&sandbox_logs_dir(&home, ver), &mut items, &mut seen);
+                collect_logs_in_dir(&sandbox_logs_dir(&sb_base, ver), &mut items, &mut seen);
             }
         }
 
@@ -839,7 +923,7 @@ async fn export_shader_cache(
     version_id: String,
     dest_zip: String,
 ) -> Result<u64, String> {
-    let (home, ver, gid) = {
+    let (sb_base, ver, gid) = {
         let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
         let ver = cfg
             .versions
@@ -847,10 +931,14 @@ async fn export_shader_cache(
             .find(|v| v.id == version_id)
             .cloned()
             .ok_or_else(|| format!("Version no encontrada: {version_id}"))?;
-        (state.home.clone(), ver, cfg.selected_game_id.clone())
+        (
+            effective_sandbox_home(&state.home, &cfg),
+            ver,
+            cfg.selected_game_id.clone(),
+        )
     };
     tokio::task::spawn_blocking(move || {
-        let sb = sandbox_paths_fast(&home, &ver, gid.as_deref())?;
+        let sb = sandbox_paths_fast(&sb_base, &ver, gid.as_deref())?;
         packager::export_shader_cache_zip(&sb, &ver.name, Path::new(&dest_zip))
     })
     .await
@@ -863,7 +951,7 @@ async fn import_shader_cache(
     version_id: String,
     src_zip: String,
 ) -> Result<usize, String> {
-    let (home, ver, gid) = {
+    let (sb_base, ver, gid) = {
         let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
         let ver = cfg
             .versions
@@ -871,10 +959,14 @@ async fn import_shader_cache(
             .find(|v| v.id == version_id)
             .cloned()
             .ok_or_else(|| format!("Version no encontrada: {version_id}"))?;
-        (state.home.clone(), ver, cfg.selected_game_id.clone())
+        (
+            effective_sandbox_home(&state.home, &cfg),
+            ver,
+            cfg.selected_game_id.clone(),
+        )
     };
     let count = tokio::task::spawn_blocking(move || {
-        let sb = sandbox_paths_fast(&home, &ver, gid.as_deref())?;
+        let sb = sandbox_paths_fast(&sb_base, &ver, gid.as_deref())?;
         packager::import_shader_cache_zip(Path::new(&src_zip), &sb)
     })
     .await
@@ -889,7 +981,7 @@ async fn backup_version_saves(
     version_id: String,
     dest_zip: String,
 ) -> Result<u64, String> {
-    let (home, ver, gid) = {
+    let (sb_base, ver, gid) = {
         let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
         let ver = cfg
             .versions
@@ -897,11 +989,15 @@ async fn backup_version_saves(
             .find(|v| v.id == version_id)
             .cloned()
             .ok_or_else(|| format!("Version no encontrada: {version_id}"))?;
-        (state.home.clone(), ver, cfg.selected_game_id.clone())
+        (
+            effective_sandbox_home(&state.home, &cfg),
+            ver,
+            cfg.selected_game_id.clone(),
+        )
     };
     tokio::task::spawn_blocking(move || {
-        let sb = sandbox_paths_fast(&home, &ver, gid.as_deref())?;
-        packager::export_saves_zip(&sb, &ver.name, Path::new(&dest_zip))
+        let sb = sandbox_paths_fast(&sb_base, &ver, gid.as_deref())?;
+        saves::export_verified_saves_zip(&sb, &ver.name, Path::new(&dest_zip))
     })
     .await
     .map_err(|e| format!("Error respaldando partidas: {e}"))?
@@ -963,7 +1059,7 @@ async fn get_shader_cache_stats(
     version_id: String,
     game_id: Option<String>,
 ) -> Result<ShaderCacheStats, String> {
-    let (home, ver) = {
+    let (sb_base, ver) = {
         let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
         let ver = cfg
             .versions
@@ -971,11 +1067,11 @@ async fn get_shader_cache_stats(
             .find(|v| v.id == version_id)
             .cloned()
             .ok_or_else(|| format!("Version no encontrada: {version_id}"))?;
-        (state.home.clone(), ver)
+        (effective_sandbox_home(&state.home, &cfg), ver)
     };
 
     tokio::task::spawn_blocking(move || {
-        let sb = sandbox_paths_fast(&home, &ver, game_id.as_deref())?;
+        let sb = sandbox_paths_fast(&sb_base, &ver, game_id.as_deref())?;
         let cache = Path::new(&sb.cache_dir);
         let shader_dir = cache.join("shaders");
         let shader_cache_files = fs::read_dir(&shader_dir)
@@ -1010,7 +1106,7 @@ async fn open_crash_log(
     game_id: Option<String>,
     crash_ref: String,
 ) -> Result<(), String> {
-    let (home, ver) = {
+    let (sb_base, ver) = {
         let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
         let ver = cfg
             .versions
@@ -1018,11 +1114,11 @@ async fn open_crash_log(
             .find(|v| v.id == version_id)
             .cloned()
             .ok_or_else(|| format!("Version no encontrada: {version_id}"))?;
-        (state.home.clone(), ver)
+        (effective_sandbox_home(&state.home, &cfg), ver)
     };
 
     let resolved = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
-        let sb = sandbox_paths_fast(&home, &ver, game_id.as_deref())?;
+        let sb = sandbox_paths_fast(&sb_base, &ver, game_id.as_deref())?;
         packager::resolve_sandbox_crash_file(Path::new(&sb.data_dir), &crash_ref)
             .ok_or_else(|| format!("No se encontro el informe {crash_ref} en el sandbox de datos."))
     })
@@ -1045,7 +1141,7 @@ async fn export_diagnostic_bundle(
     log_path: String,
     dest_zip: String,
 ) -> Result<u64, String> {
-    let (home, ver) = {
+    let (home, sb_base, ver) = {
         let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
         let ver = cfg
             .versions
@@ -1053,13 +1149,18 @@ async fn export_diagnostic_bundle(
             .find(|v| v.id == version_id)
             .cloned()
             .ok_or_else(|| format!("Version no encontrada: {version_id}"))?;
-        (state.home.clone(), ver)
+        (
+            state.home.clone(),
+            effective_sandbox_home(&state.home, &cfg),
+            ver,
+        )
     };
+    let _ = home;
 
     tokio::task::spawn_blocking(move || {
         let lp = PathBuf::from(log_path.trim());
         let summary = parse_log_file(&lp)?;
-        let sb = sandbox_paths_fast(&home, &ver, game_id.as_deref()).ok();
+        let sb = sandbox_paths_fast(&sb_base, &ver, game_id.as_deref()).ok();
         let hardware = probe_hardware();
         packager::export_diagnostic_bundle_zip(
             &ver,
@@ -1072,6 +1173,253 @@ async fn export_diagnostic_bundle(
     })
     .await
     .map_err(|e| format!("Error exportando paquete diagnostico: {e}"))?
+}
+
+fn collect_version_exes(cfg: &LauncherConfig, version_id: Option<&str>) -> (Vec<String>, bool) {
+    let mut exes = Vec::new();
+    let mut gpu_cmd = false;
+    let pick = version_id.and_then(|vid| cfg.versions.iter().find(|v| v.id == vid));
+    let list: Vec<&VersionEntry> = match pick {
+        Some(v) => vec![v],
+        None => cfg.versions.iter().collect(),
+    };
+    for v in list {
+        if !v.release_exe.trim().is_empty() {
+            exes.push(v.release_exe.clone());
+        }
+        if let Some(d) = &v.diag_exe
+            && !d.trim().is_empty()
+        {
+            exes.push(d.clone());
+        }
+        if v.capabilities.supports_gpu_cmd == Some(true) {
+            gpu_cmd = true;
+        }
+    }
+    (exes, gpu_cmd)
+}
+
+#[tauri::command]
+async fn get_system_health(
+    state: State<'_, AppState>,
+    version_id: Option<String>,
+) -> Result<SystemHealthReport, String> {
+    let home = state.home.clone();
+    let (exes, supports_gpu) = {
+        let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        let vid = version_id
+            .as_deref()
+            .or(cfg.selected_version_id.as_deref());
+        collect_version_exes(&cfg, vid)
+    };
+    tokio::task::spawn_blocking(move || {
+        windows_opt::get_system_health(&home, &exes, supports_gpu)
+    })
+    .await
+    .map_err(|e| format!("Error analizando estado del sistema: {e}"))
+}
+
+#[tauri::command]
+async fn apply_windows_action(
+    state: State<'_, AppState>,
+    version_id: Option<String>,
+    action: String,
+) -> Result<ActionOutcome, String> {
+    let home = state.home.clone();
+    let exes = {
+        let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        let vid = version_id
+            .as_deref()
+            .or(cfg.selected_version_id.as_deref());
+        collect_version_exes(&cfg, vid).0
+    };
+    tokio::task::spawn_blocking(move || match action.as_str() {
+        "smooth_on" => windows_opt::set_smooth_motion(&exes, true),
+        "smooth_off" => windows_opt::set_smooth_motion(&exes, false),
+        "rebar_on" => windows_opt::set_nvidia_rebar(&exes, true),
+        "rebar_off" => windows_opt::set_nvidia_rebar(&exes, false),
+        "power_high" => windows_opt::set_high_performance_power(),
+        "gpu_pref" => windows_opt::set_windows_gpu_preference(&exes),
+        "pagefile_safe" => windows_opt::set_pagefile_recommended(24576, 36864),
+        "agility_install" => windows_opt::install_agility_sdk(&home, &exes, true),
+        "reboot_uefi" => windows_opt::reboot_to_uefi_firmware(),
+        other => ActionOutcome {
+            ok: false,
+            message: format!("Acción desconocida: {other}"),
+            needs_reboot: false,
+            used_uac: false,
+        },
+    })
+    .await
+    .map_err(|e| format!("Error ejecutando acción Windows: {e}"))
+}
+
+#[tauri::command]
+async fn get_vram_snapshot() -> Result<VramSnapshot, String> {
+    tokio::task::spawn_blocking(vram_monitor::take_vram_snapshot)
+        .await
+        .map_err(|e| format!("Error midiendo VRAM por proceso: {e}"))
+}
+
+#[tauri::command]
+async fn close_vram_process(pid: u32) -> Result<CloseProcessResult, String> {
+    tokio::task::spawn_blocking(move || vram_monitor::close_vram_consumer(pid))
+        .await
+        .map_err(|e| format!("Error cerrando proceso: {e}"))
+}
+
+#[tauri::command]
+fn get_active_task_status(state: State<'_, AppState>) -> ActiveTaskStatus {
+    state.process.active_status()
+}
+
+#[tauri::command]
+async fn list_disk_volumes() -> Result<Vec<DiskVolumeInfo>, String> {
+    tokio::task::spawn_blocking(storage::list_disk_volumes)
+        .await
+        .map_err(|e| format!("Error listando discos: {e}"))
+}
+
+#[tauri::command]
+async fn check_game_dump_integrity(
+    game_dir: String,
+    game_exe: Option<String>,
+) -> Result<GameIntegrityReport, String> {
+    tokio::task::spawn_blocking(move || {
+        storage::check_game_integrity(&game_dir, game_exe.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Error comprobando integridad del juego: {e}"))
+}
+
+#[tauri::command]
+async fn migrate_sandboxes_location(
+    state: State<'_, AppState>,
+    dest_dir: String,
+) -> Result<StorageMigrationResult, String> {
+    if state.process.is_busy() {
+        return Err("Detén el juego o precalentamiento antes de mover cachés y partidas.".into());
+    }
+    let clean_dest = dest_dir.trim();
+    if clean_dest.is_empty() {
+        return Err("Debes seleccionar una carpeta de destino válida.".into());
+    }
+    let (home, cur_base, mut cfg_clone) = {
+        let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        (state.home.clone(), effective_sandbox_home(&state.home, &cfg), cfg)
+    };
+    let dest_path = PathBuf::from(clean_dest);
+    let dest_clone = dest_path.clone();
+
+    let migration_res = tokio::task::spawn_blocking(move || -> Result<StorageMigrationResult, String> {
+        let mut total_files = 0usize;
+        let mut total_bytes = 0u64;
+        for sub in ["sandboxes", "shared-caches", "shared-data"] {
+            let src = cur_base.join(sub);
+            if src.exists() {
+                let r = storage::migrate_directory_safe(&src, &dest_clone.join(sub), true)?;
+                total_files += r.files_copied;
+                total_bytes = total_bytes.saturating_add(r.bytes_copied);
+            }
+        }
+        Ok(StorageMigrationResult {
+            files_copied: total_files,
+            bytes_copied: total_bytes,
+            dest_path: dest_clone.to_string_lossy().into_owned(),
+        })
+    })
+    .await
+    .map_err(|e| format!("Error migrando almacenamiento: {e}"))??;
+
+    cfg_clone.sandbox_root_override = if dest_path == home {
+        None
+    } else {
+        Some(dest_path.to_string_lossy().into_owned())
+    };
+    let save_cfg = cfg_clone.clone();
+    let home_save = home.clone();
+    tokio::task::spawn_blocking(move || save_config(&home_save, &save_cfg))
+        .await
+        .map_err(|e| format!("Error guardando ruta de almacenamiento: {e}"))??;
+    {
+        let mut guard = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = cfg_clone;
+    }
+    state.invalidate_size_cache();
+    Ok(migration_res)
+}
+
+#[tauri::command]
+async fn list_save_backups(
+    state: State<'_, AppState>,
+    version_id: String,
+) -> Result<Vec<SaveBackupInfo>, String> {
+    let home = state.home.clone();
+    tokio::task::spawn_blocking(move || saves::list_save_backups(&home, &version_id))
+        .await
+        .map_err(|e| format!("Error listando backups: {e}"))
+}
+
+#[tauri::command]
+async fn restore_save_backup(
+    state: State<'_, AppState>,
+    version_id: String,
+    zip_path: String,
+) -> Result<SaveRestoreResult, String> {
+    let (home, sb_base, ver, gid) = {
+        let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        let ver = cfg
+            .versions
+            .iter()
+            .find(|v| v.id == version_id)
+            .cloned()
+            .ok_or_else(|| format!("Version no encontrada: {version_id}"))?;
+        (
+            state.home.clone(),
+            effective_sandbox_home(&state.home, &cfg),
+            ver,
+            cfg.selected_game_id.clone(),
+        )
+    };
+    tokio::task::spawn_blocking(move || {
+        let sb = sandbox_paths_fast(&sb_base, &ver, gid.as_deref())?;
+        saves::import_verified_saves_zip(&home, &ver.id, &sb, &ver.name, Path::new(&zip_path))
+    })
+    .await
+    .map_err(|e| format!("Error restaurando partida: {e}"))?
+}
+
+#[tauri::command]
+fn export_profile_share_code(version: VersionEntry) -> Result<String, String> {
+    encode_share_code(&version)
+}
+
+#[tauri::command]
+fn preview_profile_share_code(
+    code: String,
+    current_version: VersionEntry,
+) -> Result<ProfileSharePreview, String> {
+    decode_share_code(&code, &current_version)
+}
+
+#[tauri::command]
+async fn update_launcher_preferences(
+    state: State<'_, AppState>,
+    auto_warm_after_run: bool,
+    auto_backup_saves: bool,
+) -> Result<LauncherConfig, String> {
+    let snapshot = {
+        let mut cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.auto_warm_after_run = auto_warm_after_run;
+        cfg.auto_backup_saves = auto_backup_saves;
+        cfg.clone()
+    };
+    let home = state.home.clone();
+    let to_save = snapshot.clone();
+    tokio::task::spawn_blocking(move || save_config(&home, &to_save))
+        .await
+        .map_err(|e| format!("Error guardando preferencias: {e}"))??;
+    Ok(snapshot)
 }
 
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
@@ -1126,7 +1474,9 @@ pub fn run() {
     for v in &mut cfg.versions {
         let exe = Path::new(&v.release_exe);
         if exe.is_file()
-            && (v.capabilities.supports_shaders_cmd.is_none() || v.icon_data_url.is_none())
+            && (v.capabilities.supports_shaders_cmd.is_none()
+                || v.capabilities.supports_gpu_cmd.is_none()
+                || v.icon_data_url.is_none())
         {
             v.capabilities = probe_cli_capabilities(exe);
             if v.icon_data_url.is_none() {
@@ -1190,6 +1540,19 @@ pub fn run() {
             get_shader_cache_stats,
             open_crash_log,
             export_diagnostic_bundle,
+            get_system_health,
+            apply_windows_action,
+            get_vram_snapshot,
+            close_vram_process,
+            get_active_task_status,
+            list_disk_volumes,
+            check_game_dump_integrity,
+            migrate_sandboxes_location,
+            list_save_backups,
+            restore_save_backup,
+            export_profile_share_code,
+            preview_profile_share_code,
+            update_launcher_preferences,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Xen");

@@ -107,13 +107,27 @@ export function PlayView({
   const [discoveryOpen, setDiscoveryOpen] = useState(false);
   const [discovering, setDiscovering] = useState(false);
   const [discovered, setDiscovered] = useState<LocalDiscoveryResult | null>(null);
+  const [isHung, setIsHung] = useState(false);
 
   const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (activeTaskKind === "run") {
       setShowConsole(true);
+    } else {
+      setIsHung(false);
     }
+  }, [activeTaskKind]);
+
+  useEffect(() => {
+    if (activeTaskKind !== "run") return;
+    const poll = window.setInterval(() => {
+      void api
+        .getActiveTaskStatus()
+        .then((st) => setIsHung(Boolean(st.hung)))
+        .catch(() => {});
+    }, 2500);
+    return () => window.clearInterval(poll);
   }, [activeTaskKind]);
 
   useEffect(() => {
@@ -515,8 +529,7 @@ export function PlayView({
             activeVersion.profile_mode === "native" ? (
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-indigo-400/20 bg-black/50 px-4 py-2 text-xs text-zinc-200 backdrop-blur-md">
                 <span>
-                  Build <strong className="text-white">cool_fox</strong> en Modo
-                  Nativo · Activar su preset evita copias lentas por CPU en escena 3D.
+                  Build en <strong className="text-white">Modo Nativo</strong> · Activar su preset evita copias lentas por CPU y habilita 720p/VRAM reservada.
                 </span>
                 <button
                   type="button"
@@ -527,7 +540,7 @@ export function PlayView({
                   }
                   className="rounded-xl bg-indigo-500/25 px-3 py-1 text-[11px] font-semibold text-indigo-100 transition hover:bg-indigo-500/40"
                 >
-                  Activar preset cool_fox
+                  Activar preset recomendado
                 </button>
               </div>
             ) : activeVersion.capabilities.supports_warm_cmd &&
@@ -604,14 +617,27 @@ export function PlayView({
               </button>
 
               {isRunning ? (
-                <button
-                  type="button"
-                  onClick={() => void onCancelTask()}
-                  className="flex items-center gap-2 rounded-2xl border border-rose-400/35 bg-rose-500/20 px-7 py-3 text-sm font-semibold text-rose-100 transition hover:bg-rose-500/30"
-                >
-                  <Square className="h-4 w-4 fill-current" />
-                  Detener
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void onCancelTask()}
+                    className="flex items-center gap-2 rounded-2xl border border-rose-400/35 bg-rose-500/20 px-7 py-3 text-sm font-semibold text-rose-100 transition hover:bg-rose-500/30"
+                  >
+                    <Square className="h-4 w-4 fill-current" />
+                    Detener
+                  </button>
+                  {isHung && (
+                    <button
+                      type="button"
+                      onClick={() => void onCancelTask()}
+                      className="flex items-center gap-1.5 rounded-2xl border border-amber-400/40 bg-amber-500/20 px-4 py-3 text-xs font-semibold text-amber-100 transition hover:bg-amber-500/35"
+                      title="Windows detecta que la ventana del juego no responde"
+                    >
+                      <AlertTriangle className="h-3.5 w-3.5 text-amber-300" />
+                      Cerrar bloqueado
+                    </button>
+                  )}
+                </div>
               ) : (
                 <button
                   type="button"

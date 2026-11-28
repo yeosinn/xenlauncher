@@ -1,4 +1,4 @@
-export type DockTab = "play" | "versions" | "shaders" | "settings" | "logs";
+export type DockTab = "play" | "versions" | "shaders" | "system" | "settings" | "logs";
 
 export type LaunchWindowAction = "minimize" | "close_ui" | "stay";
 
@@ -23,6 +23,7 @@ export interface CliCapabilities {
   supports_translate_paths?: boolean | null;
   supports_shaders_cmd?: boolean | null;
   supports_warm_cmd?: boolean | null;
+  supports_gpu_cmd?: boolean | null;
 }
 
 export interface VersionEntry {
@@ -43,6 +44,7 @@ export interface VersionEntry {
   preserve_native_toml: boolean;
   icon_data_url: string | null;
   added_at_epoch: number;
+  drivers_seen?: string[];
 }
 
 export interface GameEntry {
@@ -62,6 +64,9 @@ export interface LauncherConfig {
   accent_theme: AccentTheme | string;
   selected_game_id: string | null;
   selected_version_id: string | null;
+  sandbox_root_override?: string | null;
+  auto_warm_after_run?: boolean;
+  auto_backup_saves?: boolean;
   games: GameEntry[];
   versions: VersionEntry[];
 }
@@ -278,4 +283,150 @@ export interface LogSummary {
   headline: string;
   findings: string[];
   recommendation: string;
+}
+
+export interface GpuAdapterDetail {
+  name: string;
+  vendor_id: number;
+  vendor_name: string;
+  dedicated_mb: number;
+  shared_mb: number;
+  budget_mb: number;
+  used_mb: number;
+  is_integrated: boolean;
+  luid_low: number;
+  luid_high: number;
+}
+
+export interface SystemHealthReport {
+  windows_build: number;
+  windows_display: string;
+  needs_agility_sdk: boolean;
+  agility_dll_present: boolean;
+  agility_dll_sha_ok: boolean;
+  agility_cache_ready: boolean;
+  is_uefi: boolean | null;
+  motherboard_maker: string;
+  motherboard_model: string;
+  rebar_guide_title: string;
+  rebar_guide_steps: string[];
+  total_ram_mb: number;
+  avail_ram_mb: number;
+  total_commit_mb: number;
+  avail_commit_mb: number;
+  pagefile_only_mb: number;
+  pagefile_system_managed: boolean | null;
+  pagefile_ok: boolean;
+  power_scheme_name: string;
+  power_scheme_guid: string;
+  power_is_high_or_ultimate: boolean;
+  gpu_preference_set: boolean | null;
+  nvidia_present: boolean;
+  is_rtx_40_or_50: boolean;
+  nvidia_driver_version: string | null;
+  nvidia_bar1_total_mb: number | null;
+  nvidia_bar1_large: boolean | null;
+  runtime_gpu_probe_ok: boolean | null;
+  runtime_gpu_adapter: string | null;
+  runtime_rebar_heap: boolean | null;
+  runtime_gpu_probe_error: string | null;
+  smooth_motion_status: string;
+  nvidia_rebar_profile_set: boolean | null;
+  checked_exes: string[];
+  adapters: GpuAdapterDetail[];
+}
+
+export interface ActionOutcome {
+  ok: boolean;
+  message: string;
+  needs_reboot: boolean;
+  used_uac: boolean;
+}
+
+export interface VramProcessItem {
+  pid: number;
+  exe_name: string;
+  display_name: string;
+  vram_mb: number;
+  ram_mb: number;
+  protected: boolean;
+}
+
+export interface VramSnapshot {
+  adapter_vram_used_mb: number;
+  total_ram_mb: number;
+  avail_ram_mb: number;
+  free_commit_mb: number;
+  top_processes: VramProcessItem[];
+  self_vram_mb: number;
+}
+
+export interface CloseProcessResult {
+  ok: boolean;
+  message: string;
+}
+
+export interface ActiveTaskStatus {
+  busy: boolean;
+  kind: string | null;
+  pid: number | null;
+  hung: boolean;
+}
+
+export interface DiskVolumeInfo {
+  root_path: string;
+  label: string;
+  free_mb: number;
+  total_mb: number;
+  drive_kind: string;
+  is_removable: boolean;
+}
+
+export interface GameIntegrityReport {
+  ok: boolean;
+  dump_size_gb: number;
+  file_count_sampled: number;
+  has_game_exe: boolean;
+  game_exe_size_mb: number;
+  has_shader_pack: boolean;
+  has_level_or_data_pack: boolean;
+  path_ascii: boolean;
+  inside_repo: boolean;
+  on_removable_drive: boolean;
+  drive_free_gb: number;
+  warnings: string[];
+}
+
+export interface StorageMigrationResult {
+  files_copied: number;
+  bytes_copied: number;
+  dest_path: string;
+}
+
+export interface SaveBackupInfo {
+  file_name: string;
+  path: string;
+  size_bytes: number;
+  modified_epoch: number;
+  is_auto: boolean;
+}
+
+export interface SaveRestoreResult {
+  files_restored: number;
+  safety_backup_path: string | null;
+}
+
+export interface ProfileDiffItem {
+  key: string;
+  old_value: string | null;
+  new_value: string | null;
+}
+
+export interface ProfileSharePreview {
+  format: string;
+  mode: ProfileMode;
+  preset_id: string | null;
+  env: Record<string, string>;
+  diffs: ProfileDiffItem[];
+  warnings: string[];
 }
