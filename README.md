@@ -1,6 +1,6 @@
 # Xen (`xen-launcher`)
 
-Launcher minimalista de código abierto para gestionar múltiples compilaciones de **Victory / forks compatibles** en sandboxes aislados, precalentar shaders DXIL/pipelines y diagnosticar logs de rendimiento en Windows.
+Launcher minimalista de código abierto para gestionar múltiples compilaciones de **forks compatibles** en sandboxes aislados, precalentar shaders DXIL/pipelines y diagnosticar logs de rendimiento en Windows.
 
 > **Aviso importante:** Este repositorio contiene **únicamente** el código fuente de Xen. No incluye archivos de juegos con copyright ni ejecutables de terceros.
 
